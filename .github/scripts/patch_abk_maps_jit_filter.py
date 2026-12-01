@@ -13,10 +13,10 @@ Problem (2026-12-01):
     one distinct inode.
 
     The mapping itself is legitimate and must stay (it holds compiled code), so this filters only
-    the listing: for app-uid readers, show_map()/show_smap() skip VMAs whose backing file is named
-    jit-cache.  This applies to every ordinary app (uid >= 10000), not just to a detector: the same
-    rows disappear for the whole app population.  system_server, kernel threads and root readers
-    keep the real view, and nothing is unmapped or modified.
+    the listing: show_map()/show_smap() skip VMAs whose backing file is named jit-cache.  This
+    applies to every ordinary app (uid >= 10000), not just to a detector: the same rows disappear
+    for the whole app population.  system_server, kernel threads and root readers keep the real
+    view, and nothing is unmapped or modified.
 
 Touched file: fs/proc/task_mmu.c.  Re-running is a no-op; missing anchors abort with exit code 2.
 """
@@ -63,21 +63,22 @@ HELPER = (
     "\n"
 )
 
-# Anchor on the signature and the opening brace only: the body layout differs between kernel
-# revisions (the pad-vma patch changes the declarations), and a body anchor already broke one CI run.
+# Anchors use the signature plus the opening brace only: the body layout differs between kernel
+# revisions (Android's pad-vma backport adds get_data_vma()/get_pad_vma(), the plain 6.1 layout
+# passes the vma itself as the void* cursor), and a body anchor already broke one CI run.
 SHOW_MAP_ANCHOR = "static int show_map(struct seq_file *m, void *v)\n{\n"
-SHOW_MAP_ADD = (
+SHOW_MAP_ADD_TEMPLATE = (
     "\n"
     "\t/* ABK " + MARKER + " */\n"
-    "\tif (abk_maps_hide_vma(get_data_vma(v)))\n"
+    "\tif (abk_maps_hide_vma(@VMA@))\n"
     "\t\treturn 0;\n"
 )
 
 SHOW_SMAP_ANCHOR = "static int show_smap(struct seq_file *m, void *v)\n{\n"
-SHOW_SMAP_ADD = (
+SHOW_SMAP_ADD_TEMPLATE = (
     "\n"
     "\t/* ABK " + MARKER + " */\n"
-    "\tif (abk_maps_hide_vma(get_data_vma(v)))\n"
+    "\tif (abk_maps_hide_vma(@VMA@))\n"
     "\t\treturn 0;\n"
 )
 
@@ -117,22 +118,30 @@ def main():
             die("anchor '%s' matched %d times (expected 1) in %s"
                 % (label, text.count(anchor), path))
 
-    if "get_data_vma(" not in text:
-        die("get_data_vma() helper missing; refusing to guess the vma accessor")
+    # The vma accessor differs between trees: Android's pad-vma backport exposes get_data_vma(),
+    # while the plain 6.1 layout passes the vma itself as the void* iteration cursor.
+    if "get_data_vma(" in text:
+        vma_expr = "get_data_vma(v)"
+    else:
+        vma_expr = "(struct vm_area_struct *)v"
+
+    map_add = SHOW_MAP_ADD_TEMPLATE.replace("@VMA@", vma_expr)
+    smap_add = SHOW_SMAP_ADD_TEMPLATE.replace("@VMA@", vma_expr)
 
     text = text.replace(INCLUDE_ANCHOR, INCLUDE_ADD, 1)
     text = text.replace(FN_ANCHOR, HELPER + FN_ANCHOR, 1)
-    text = text.replace(SHOW_MAP_ANCHOR, SHOW_MAP_ANCHOR + SHOW_MAP_ADD, 1)
-    text = text.replace(SHOW_SMAP_ANCHOR, SHOW_SMAP_ANCHOR + SHOW_SMAP_ADD, 1)
+    text = text.replace(SHOW_MAP_ANCHOR, SHOW_MAP_ANCHOR + map_add, 1)
+    text = text.replace(SHOW_SMAP_ANCHOR, SHOW_SMAP_ANCHOR + smap_add, 1)
 
-    if text.count("abk_maps_hide_vma(get_data_vma(v))") != 2:
+    if text.count("abk_maps_hide_vma(" + vma_expr + ")") != 2:
         die("verification failed: expected two call sites")
     if text.count("static inline bool abk_maps_hide_vma") != 1:
         die("verification failed: helper definition missing")
 
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
-    print("[patch] " + REL_SRC + " (app-uid readers no longer see jit-cache VMAs)")
+    print("[patch] " + REL_SRC + " (app-uid readers no longer see jit-cache VMAs; accessor "
+          + vma_expr + ")")
     return 0
 
 
