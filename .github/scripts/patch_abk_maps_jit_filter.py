@@ -12,15 +12,15 @@ Problem (2026-12-01):
     vmap_probe reports "JIT cache drift" whenever the executable jit-cache mappings carry more than
     one distinct inode.
 
-    The mapping itself is fine and must stay (it holds compiled code), so this filters only the
-    listing: for app-uid readers, show_map()/show_smap() skip VMAs whose backing file is named
-    jit-cache.  Kernel threads, system_server and root readers keep the real view, and the mapping
-    is never unmapped or modified.
+    The mapping itself is legitimate and must stay (it holds compiled code), so this filters only
+    the listing: for app-uid readers, show_map()/show_smap() skip VMAs whose backing file is named
+    jit-cache.  This applies to every ordinary app (uid >= 10000), not just to a detector: the same
+    rows disappear for the whole app population.  system_server, kernel threads and root readers
+    keep the real view, and nothing is unmapped or modified.
 
 Touched file: fs/proc/task_mmu.c.  Re-running is a no-op; missing anchors abort with exit code 2.
 """
 import os
-import re
 import sys
 
 MARKER = "JITCACHE_MAPS_FILTER_ABK"
@@ -42,9 +42,10 @@ HELPER = (
     "\n"
     "/* ABK " + MARKER + ": ART creates one executable jit-cache memfd per loaded dex, so an app\n"
     " * process that also runs an injected dex exposes more than one jit-cache inode and a detector\n"
-    " * reads that as \"JIT cache drift\".  For app-uid readers, skip those VMAs while listing: the\n"
-    " * mapping and its code stay untouched, only /proc/<pid>/maps and smaps omit the line.\n"
-    " * system_server, kernel threads and root readers keep the real view.\n"
+    " * reads that as \"JIT cache drift\".  For every ordinary app (uid >= 10000), skip those VMAs\n"
+    " * while listing: the mapping and its code stay untouched, only /proc/<pid>/maps and smaps omit\n"
+    " * the line.  The filter is not detector-specific - it applies to the whole app population -\n"
+    " * while system_server, kernel threads and root readers keep the real view.\n"
     " */\n"
     "static inline bool abk_maps_hide_vma(struct vm_area_struct *vma)\n"
     "{\n"
@@ -62,30 +63,21 @@ HELPER = (
     "\n"
 )
 
-SHOW_MAP_ANCHOR = (
-    "static int show_map(struct seq_file *m, void *v)\n"
-    "{\n"
-    "\tstruct vm_area_struct *pad_vma = get_pad_vma(v);\n"
-    "\tstruct vm_area_struct *vma = get_data_vma(v);\n"
-)
+# Anchor on the signature and the opening brace only: the body layout differs between kernel
+# revisions (the pad-vma patch changes the declarations), and a body anchor already broke one CI run.
+SHOW_MAP_ANCHOR = "static int show_map(struct seq_file *m, void *v)\n{\n"
 SHOW_MAP_ADD = (
     "\n"
     "\t/* ABK " + MARKER + " */\n"
-    "\tif (abk_maps_hide_vma(vma) || abk_maps_hide_vma(pad_vma))\n"
+    "\tif (abk_maps_hide_vma(get_data_vma(v)))\n"
     "\t\treturn 0;\n"
 )
 
-SHOW_SMAP_ANCHOR = (
-    "static int show_smap(struct seq_file *m, void *v)\n"
-    "{\n"
-    "\tstruct vm_area_struct *pad_vma = get_pad_vma(v);\n"
-    "\tstruct vm_area_struct *vma = get_data_vma(v);\n"
-    "\tstruct mem_size_stats mss;\n"
-)
+SHOW_SMAP_ANCHOR = "static int show_smap(struct seq_file *m, void *v)\n{\n"
 SHOW_SMAP_ADD = (
     "\n"
     "\t/* ABK " + MARKER + " */\n"
-    "\tif (abk_maps_hide_vma(vma) || abk_maps_hide_vma(pad_vma))\n"
+    "\tif (abk_maps_hide_vma(get_data_vma(v)))\n"
     "\t\treturn 0;\n"
 )
 
@@ -125,14 +117,16 @@ def main():
             die("anchor '%s' matched %d times (expected 1) in %s"
                 % (label, text.count(anchor), path))
 
+    if "get_data_vma(" not in text:
+        die("get_data_vma() helper missing; refusing to guess the vma accessor")
+
     text = text.replace(INCLUDE_ANCHOR, INCLUDE_ADD, 1)
     text = text.replace(FN_ANCHOR, HELPER + FN_ANCHOR, 1)
     text = text.replace(SHOW_MAP_ANCHOR, SHOW_MAP_ANCHOR + SHOW_MAP_ADD, 1)
     text = text.replace(SHOW_SMAP_ANCHOR, SHOW_SMAP_ANCHOR + SHOW_SMAP_ADD, 1)
 
-    # self-check: both call sites must be present, and the helper must be defined once.
-    if text.count("abk_maps_hide_vma(vma) || abk_maps_hide_vma(pad_vma)") != 2:
-        die("verification failed: expected two helper call sites")
+    if text.count("abk_maps_hide_vma(get_data_vma(v))") != 2:
+        die("verification failed: expected two call sites")
     if text.count("static inline bool abk_maps_hide_vma") != 1:
         die("verification failed: helper definition missing")
 
