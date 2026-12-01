@@ -7072,6 +7072,16 @@ jobs:
                      "$KERNEL_ROOT/arch/arm64/configs" 2>/dev/null); do
             echo "[ABK] USER_NS enabled in $f"
           done
+      - name: 隐藏 jit-cache 映射 (ABK)
+        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -uo pipefail
+          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_abk_maps_jit_filter.py"
+          [ -f "$PATCHER" ] || { echo "::error::maps jit filter patcher missing"; exit 1; }
+          python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::maps jit filter patcher FAILED"; exit 1; }
+          echo "[ABK] app-uid readers no longer see jit-cache VMAs"
+
       - name: 编译内核
         uses: nick-fields/retry@v4
         with:
