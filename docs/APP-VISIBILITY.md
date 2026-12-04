@@ -1,8 +1,9 @@
 # 应用侧可见性加固（内核）
 
 实现：`.github/scripts/patch_abk_app_vis.py`（构建步骤「应用侧可见性加固 (ABK)」）。
-所有规则只在调用者是 **app uid（`current_uid().val >= 10000`）** 时生效；root、system、
-ksu 域进程看到的永远是完整视图。
+所有规则只在调用者是 **普通 app uid** 时生效：`uid < 10000`（root、system、daemon）和
+**KernelSU allowlist 里的应用**（`__ksu_is_allow_uid_for_current(uid)`，即 root 管理器里
+已授权的应用，如 MT 管理器）看到的永远是完整视图；其余 `uid >= 10000` 的应用才被过滤。
 
 ## 1. 目录遮蔽：看得见，里面是空的
 
@@ -82,3 +83,22 @@ proc sysfs configfs bpf tracefs debugfs fuse fuseblk overlay
 | 时间 | 内核 | 结果 |
 |---|---|---|
 | 2026-11-17 | `ab10005064` | `policy: applied 2146, deferred 245, failed 0`；`/data/local/tmp` 可 stat、子项 ENOENT；`/dev/pts/ptmx` 可 stat；droidspace 运行时 Duck 通过 |
+
+## 更新日志
+
+### 2026-12-05 — root 应用保留完整视图（MT 终端 SIGSEGV 修复）
+
+- **现象**：刷入带本加固的内核后，MT 管理器 2.26.12（以及旧版本）一开终端就
+  `进程已结束 (signal 11)`；刷回原厂内核则正常。
+- **根因**：MT 终端在 `libterm.so::createSubprocess` 里 fork 子进程后调用 `exit()`；
+  fork 前 MT 主进程已加载 Adreno GLES，`exit()` 的 `__cxa_finalize` 在子进程里执行
+  GL 驱动的析构函数 → SIGSEGV。触发条件是子进程在 exec 前走了错误分支，而 MT 已
+  在 KernelSU allowlist 中（root 应用），本应拿到完整视图。
+- **修复**：三条规则的门控从 `current_uid().val >= 10000` 改为统一的
+  `abk_uid_full_view()`：`uid < 10000` 或 `__ksu_is_allow_uid_for_current(uid)`
+  为真时返回完整视图，只有未被授权的普通 app uid 继续过滤。
+- **范围**：只改判断条件；目录遮蔽、devpts 属主、`/dev` 外来挂载三套规则的行为
+  对普通应用不变。
+- **验证**：提交 `c0565d7`，构建 run `47369278781`（`BakaSU_kernel-android14-6.1-138`）；
+  MT 管理器终端恢复正常，普通应用仍被过滤。
+
