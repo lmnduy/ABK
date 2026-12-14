@@ -1912,10 +1912,10 @@ jobs:
           PY
 
       - name: 隐藏 root 框架 SELinux 上下文 (ABK)
-        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU')
+        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
         env:
           ABK_FEATURE_ID: susfs
-          ABK_FEATURE_FAILURE_MESSAGE: "BakaSU SELinux context hiding integration failed"
+          ABK_FEATURE_FAILURE_MESSAGE: "SELinux context hiding integration failed"
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
           set -uo pipefail
