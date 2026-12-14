@@ -64,6 +64,36 @@ proc sysfs configfs bpf tracefs debugfs fuse fuseblk overlay
 `/data/adb`（f2fs）、`/system`（erofs）——app 视角全不可见，root 视角全可见；
 其中挂载点属主是 `shell` 的那个按判据**不隐藏**，说明规则精确而不是粗暴屏蔽整个 `/dev`。
 
+## 4. jit-cache 映射过滤（`patch_abk_maps_jit_filter.py`）
+
+`/proc/<pid>/maps`、`smaps` 对普通 app uid 隐藏 ART 的 `jit-cache` VMA：注入 dex 的进程会
+暴露多个 jit-cache inode，检测器把它读成 “JIT cache drift”。只影响列表输出，映射本身不动。
+
+门控与第 1–3 条一致：`uid < 10000`、ksu 域、以及 **KSU allowlist 里的应用**保留完整视图，
+只有未被授权的普通 app uid 才过滤。
+
+## 5. SELinux 上下文隐藏（`patch_abk_selinux_ctx_hide.py`）
+
+`selinux_inode_setxattr()` 对 app uid（≥ 10000）的 `security.selinux` 重打标签请求做前缀检查：
+
+```
+u:r:ksu:、u:object_r:ksu_file:、u:object_r:ksu_data_file:、
+u:r:magisk:、u:object_r:magisk_file:、u:object_r:lsposed_file:、
+u:r:droidspacesd:、u:r:msd_app:、u:r:msd_daemon:、
+u:object_r:xposed_data:、u:object_r:xposed_file:、u:r:adbroot:、
+u:object_r:zygisk_file:、u:object_r:yukizygisk_file:、u:r:kp:
+```
+
+命中直接返回 `-EINVAL`，且发生在 `relabelfrom`/`relabelto` AVC 之前。这样：
+
+- app 用 `NETLINK_SELINUX` + `setxattr("/proc/self/fd/N", "security.selinux", …)` 探测时，
+  root 框架类型表现为“类型不存在”（EINVAL），不再得到 EACCES；
+- 不产生 tsid=ksu 的 AVC，SUSFS 的 AVC 日志改写没有可伪造的 `priv_app` tcontext；
+- stock 上下文（如 `u:r:app_zygote:s0`）仍是 EACCES，与 selinuxfs 上下文 oracle 一致。
+
+`CAP_MAC_ADMIN` 调用者保留原生强制解析路径；**KSU allowlist 里的应用**不受此检查影响
+（`__ksu_is_allow_uid_for_current()`），root 应用/root 工具看到完整策略视图。
+
 ## 内核参数
 
 `CONFIG_USER_NS=y` + `CONFIG_NAMESPACES=y`：容器与部分 root 工具需要。
@@ -101,4 +131,23 @@ proc sysfs configfs bpf tracefs debugfs fuse fuseblk overlay
   对普通应用不变。
 - **验证**：提交 `c0565d7`，构建 run `47369278781`（`BakaSU_kernel-android14-6.1-138`）；
   MT 管理器终端恢复正常，普通应用仍被过滤。
+
+### 2026-12-14 — SELinux 上下文隐藏 + allowlist 豁免补全
+
+- **现象**：Duck Detector `2026.12.14` 的 SELinux 卡片报
+  `Enforcing with audit rewrite`：`NETLINK_SELINUX` 探测把 `u:r:ksu:s0`、
+  `u:object_r:ksu_file:s0`、`u:r:magisk:s0`、`u:object_r:lsposed_file:s0`、
+  `u:r:droidspacesd:s0` 判为“现存类型”，且 logcat 出现
+  `tcontext=u:r:priv_app:s0:c512,c768`（SUSFS AVC 日志改写）。
+- **根因**：`selinux_inode_setxattr()` 对 app 的 `security.selinux` 请求走到
+  `security_context_to_sid()`，root 框架类型在 live policy 里能解析，于是返回 EACCES
+  而不是 EINVAL；随后 `relabelto` 被拒产生 tsid=ksu 的 AVC，被 SUSFS 改写成 priv_app。
+- **修复**：新增 `patch_abk_selinux_ctx_hide.py`，在 `selinux_inode_setxattr()` 里对 app uid
+  的上述类型前缀直接返回 `-EINVAL`（在 relabelfrom/relabelto AVC 之前）；stock 上下文保持
+  EACCES，`CAP_MAC_ADMIN` 与 KSU allowlist 应用保留原生路径。
+- **补全**：`patch_abk_maps_jit_filter.py` 的 jit-cache 过滤也加入
+  `__ksu_is_allow_uid_for_current()` 豁免，root 应用在 `/proc/<pid>/maps` 与 SELinux
+  重打标签两条路径上都拿到完整视图。
+- **验证**：提交 `f4399bf`（SELinux 修复）后 Duck 的 SELinux 卡片恢复正常；
+  提交 `914ec86` 为 maps/SELinux 两处补上 allowlist 豁免。
 
