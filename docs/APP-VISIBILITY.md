@@ -148,6 +148,7 @@ u:object_r:zygisk_file:、u:object_r:yukizygisk_file:、u:r:kp:
 - **补全**：`patch_abk_maps_jit_filter.py` 的 jit-cache 过滤也加入
   `__ksu_is_allow_uid_for_current()` 豁免，root 应用在 `/proc/<pid>/maps` 与 SELinux
   重打标签两条路径上都拿到完整视图。
-- **验证**：提交 `f4399bf`（SELinux 修复）后 Duck 的 SELinux 卡片恢复正常；
-  提交 `914ec86` 为 maps/SELinux 两处补上 allowlist 豁免。
+- **验证**：提交 `f4399bf`（SELinux 修复，run `49221471492`）后 Duck 的 SELinux 卡片恢复正常；
+  提交 `914ec86`（run `49227246800`）为 maps/SELinux 两处补上 allowlist 豁免，
+  刷入后 Duck 复测无回归、MT 管理器终端正常，普通 app 的 maps 过滤与 SELinux 拒绝行为不变。
 
