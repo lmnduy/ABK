@@ -31,6 +31,10 @@ INCLUDE_ADD = (
     INCLUDE_ANCHOR
     + "#include <linux/cred.h> /* ABK " + MARKER + " */\n"
     + "#include <linux/string.h> /* ABK " + MARKER + " */\n"
+    + "\n"
+    + "#if IS_ENABLED(CONFIG_KSU)\n"
+    + "extern bool __ksu_is_allow_uid_for_current(uid_t uid);\n"
+    + "#endif\n"
 )
 
 FN_ANCHOR = (
@@ -45,14 +49,20 @@ HELPER = (
     " * reads that as \"JIT cache drift\".  For every ordinary app (uid >= 10000), skip those VMAs\n"
     " * while listing: the mapping and its code stay untouched, only /proc/<pid>/maps and smaps omit\n"
     " * the line.  The filter is not detector-specific - it applies to the whole app population -\n"
-    " * while system_server, kernel threads and root readers keep the real view.\n"
+    " * while system_server, kernel threads, root readers and KernelSU-allowlisted apps keep the\n"
+    " * real view.\n"
     " */\n"
     "static inline bool abk_maps_hide_vma(struct vm_area_struct *vma)\n"
     "{\n"
     "\tconst struct dentry *dentry;\n"
+    "\tuid_t uid = current_uid().val;\n"
     "\n"
-    "\tif (likely(current_uid().val < 10000))\n"
+    "\tif (likely(uid < 10000))\n"
     "\t\treturn false;\n"
+    "#if IS_ENABLED(CONFIG_KSU)\n"
+    "\tif (__ksu_is_allow_uid_for_current(uid))\n"
+    "\t\treturn false;\n"
+    "#endif\n"
     "\tif (!vma || !vma->vm_file)\n"
     "\t\treturn false;\n"
     "\tdentry = vma->vm_file->f_path.dentry;\n"
