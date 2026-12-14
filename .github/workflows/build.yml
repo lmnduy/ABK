@@ -1911,6 +1911,19 @@ jobs:
                               break
           PY
 
+      - name: 隐藏 root 框架 SELinux 上下文 (ABK)
+        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU')
+        env:
+          ABK_FEATURE_ID: susfs
+          ABK_FEATURE_FAILURE_MESSAGE: "BakaSU SELinux context hiding integration failed"
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -uo pipefail
+          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_abk_selinux_ctx_hide.py"
+          [ -f "$PATCHER" ] || { echo "::error::SELinux context patcher missing"; exit 1; }
+          python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::SELinux context patcher FAILED"; exit 1; }
+          echo "[ABK] app relabels naming root-framework SELinux types now return EINVAL"
+
       - name: 为 BakaSU/SukiSU 注入 hide_from 派发 (ABK)
         if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU')
         env:
