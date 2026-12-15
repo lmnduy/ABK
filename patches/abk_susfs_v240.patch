@@ -607,15 +607,15 @@ index 516bfd2..f5cecee 100644
  		return hide_sus_mnts_for_non_su_procs(argc, argv);
  	if (!strcmp(argv[1], "add_sus_map"))
 diff --git a/ksu_susfs/jni/features/sus_path.c b/ksu_susfs/jni/features/sus_path.c
-index a3e0990..28c684e 100644
+index a3e0990..becff50 100644
 --- a/ksu_susfs/jni/features/sus_path.c
 +++ b/ksu_susfs/jni/features/sus_path.c
 @@ -11,24 +11,53 @@
  
  #define CMD_SUSFS_ADD_SUS_PATH 0x55550
  #define CMD_SUSFS_ADD_SUS_PATH_LOOP 0x55553
-+#define CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM 0x55554 /* ABK SUS_PATH_UID_HIDE_FROM_ABK */
-+#define CMD_SUSFS_ADD_HIDDEN_UID 0x55555 /* ABK SUSFS_HIDDEN_UID_ABK */
++#define CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM 0x55557 /* ABK SUS_PATH_UID_HIDE_FROM_ABK */
++#define CMD_SUSFS_ADD_HIDDEN_UID 0x55558 /* ABK SUSFS_HIDDEN_UID_ABK */
  
  struct st_susfs_sus_path {
  	char                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
