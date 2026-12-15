@@ -1486,12 +1486,8 @@ jobs:
               fi
               ;;
             "BakaSU")
-              echo "添加 BakaSU (lmnduy/BakaSU)..."
-              setup_script="$(mktemp)"
-              curl -fLSs "https://raw.githubusercontent.com/lmnduy/BakaSU/main/kernel/setup.sh" -o "$setup_script"
-              sed -i 's#https://github.com/Baka-SU/BakaSU#https://github.com/lmnduy/BakaSU#g' "$setup_script"
-              bash "$setup_script" "$BRANCH"
-              rm -f "$setup_script"
+              echo "添加 BakaSU..."
+              curl -fLSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s "$BRANCH"
               ;;
           esac
 
