@@ -1,5 +1,9 @@
 # SUSFS per-target UID hiding
 
+> **2026-12-15 更新**：SUSFS v2.4.0 起使用合并补丁 `patches/abk_susfs_v240.patch`（`patches/apply-all.sh`
+> 与 `cli/build-cli.sh` 已改为新链），命令号为 `0x55557/0x55558/0x55559`；下方描述中的旧命令号与
+> “三补丁”流程仅适用于 SUSFS v2.3.0。
+
 让 **uid 隐藏与路径隐藏都只对指定的应用生效**，而不是全局生效。
 
 面向的场景：检测器（例如春秋 Native Check）会把 PackageManager 的可见性
@@ -18,10 +22,10 @@ SUSFS 自带的 `add_hidden_uid` 是**全局**表，隐藏一个包会让所有�
 
 | 位置 | 内容 |
 |---|---|
-| `patches/patch_susfs_hide_from_uid.py` | sus_path per-target（`0x55554`），内核 + CLI |
+| `patches/patch_susfs_hide_from_uid.py` | sus_path per-target（`0x55557`），内核 + CLI |
 | `patches/patch_hide_from_cli_only.py` | 上者的 CLI-only 变体（补 `struct st_susfs_sus_path.uid`） |
-| `patches/patch_susfs_hidden_uid.py` | 全局 hidden-uid 表 + `add_hidden_uid`（`0x55555`） |
-| `patches/patch_susfs_hidden_uid_from.py` | **per-target** hidden-uid 表（`0x55556`）+ sys.c 钩子重写 + dispatch 注入 |
+| `patches/patch_susfs_hidden_uid.py` | 全局 hidden-uid 表 + `add_hidden_uid`（`0x55558`） |
+| `patches/patch_susfs_hidden_uid_from.py` | **per-target** hidden-uid 表（`0x55559`）+ sys.c 钩子重写 + dispatch 注入 |
 | `cli/build-cli.sh` | 用 NDK 从 SUSFS 源码重编 `ksu_susfs` |
 | `device/hmaoss.sh` | HMA-OSS zygote 资产：开机按 `targets.txt` 成对同步 |
 | `device/susfs_sync.sh` | HMA-OSS app 资产：手动同步版本 |
@@ -31,8 +35,8 @@ SUSFS 自带的 `add_hidden_uid` 是**全局**表，隐藏一个包会让所有�
 ## 内核侧 ABI
 
 ```c
-#define CMD_SUSFS_ADD_HIDDEN_UID        0x55555  /* 全局，慎用 */
-#define CMD_SUSFS_ADD_HIDDEN_UID_FROM   0x55556  /* per-target */
+#define CMD_SUSFS_ADD_HIDDEN_UID        0x55558  /* 全局，慎用 */
+#define CMD_SUSFS_ADD_HIDDEN_UID_FROM   0x55559  /* per-target */
 
 struct st_susfs_hidden_uid_from { uid_t uid; uid_t target_uid; int err; };
 ```
@@ -79,7 +83,7 @@ if (which == PRIO_USER && who >= 0 &&
 
 | 项 | 版本 |
 |---|---|
-| 内核 | 6.1.138-android14-11（BakaSU，SUSFS v2.3.0 基线 5192aa2d） |
+| 内核 | 6.1.138-android14-11（BakaSU，SUSFS v2.4.0 基线 fda3dab） |
 | SUSFS | simonpunk/susfs4ksu `gki-android14-6.1` |
 | HMA-OSS | 5c287a4+8 |
 | NDK | 26.0.10792818 |

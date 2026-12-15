@@ -5,9 +5,9 @@
 | 层 | 位置 | 作用域 | 命令 |
 |---|---|---|---|
 | 包可见性 | HMA-OSS（Zygisk/Java 钩子） | per-target | 由 HMA 配置生成 `targets.txt` |
-| 路径 | SUSFS sus_path | per-target | `add_sus_path_hide_from <path> <target_uid>` (0x55554) |
-| uid | SUSFS hidden uid | **全局** | `add_hidden_uid <uid>` (0x55555) |
-| uid | 本仓库新增 | **per-target** | `add_hidden_uid_from <hidden_uid> <target_uid>` (0x55556) |
+| 路径 | SUSFS sus_path | per-target | `add_sus_path_hide_from <path> <target_uid>` (0x55557) |
+| uid | SUSFS hidden uid | **全局** | `add_hidden_uid <uid>` (0x55558) |
+| uid | 本仓库新增 | **per-target** | `add_hidden_uid_from <hidden_uid> <target_uid>` (0x55559) |
 
 三者需要一致：如果包被隐藏、路径被隐藏，但 uid 仍能通过 `getpriority` 查到，
 检测器就会判定"有隐藏行为"；反之如果 uid 被全局隐藏，其他应用也会看到异常。
@@ -75,7 +75,7 @@ per-target 表把"隐藏谁"和"对谁隐藏"解耦，既保持隐藏效果，�
 
 ## 与路径层的关系
 
-`sus_path` 的 per-target 实现（`0x55554`）用 `(ino, dev, target_uid)` 判权，
+`sus_path` 的 per-target 实现（`0x55557`）用 `(ino, dev, target_uid)` 判权，
 本仓库的 uid 层用 `(uid, target_uid)`，两者独立但语义对齐：
 同一行 `targets.txt` 会同时产生路径对与 uid 对。
 

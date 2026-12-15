@@ -14,7 +14,7 @@ python3 patches/patch_susfs_hidden_uid_from.py <susfs> <kernel_root>
 检查点：
 
 - `CMD_SUSFS_ADD_SUS_PATH_LOOP 0x55553` 仍是 hide_from/新命令的插入锚点
-- `susfs_def.h` 的命令号段没被上游占用（`0x55554/0x55555/0x55556`）
+- `susfs_def.h` 的命令号段没被上游占用（`0x55557/0x55558/0x55559`）
 - `susfs.c` 里 `static DEFINE_HASHTABLE(ABK_HIDDEN_UID_HLIST, 8);` 存在（第二、三个补丁的锚点）
 - `kernel/sys.c` 的 `getpriority` / `setpriority` 原型没变（第三个补丁会改写两处调用）
 
@@ -23,7 +23,7 @@ python3 patches/patch_susfs_hidden_uid_from.py <susfs> <kernel_root>
 - 内核树的 susfs 副本路径：`common/include/linux/susfs.h`、`common/fs/susfs.c`、
   `common/include/linux/susfs_def.h`——第三个补丁会**同时**改模板和树内副本
 - BakaSU / SukiSU 的 `KernelSU/kernel/supercall/dispatch.c`：
-  确认 `case CMD_SUSFS_ADD_HIDDEN_UID:` 已由前一个补丁注入（本补丁在其后插入 `0x55556`）
+  确认 `case CMD_SUSFS_ADD_HIDDEN_UID:` 已由前一个补丁注入（本补丁在其后插入 `0x55559`）
 - `CONFIG_KSU_SUSFS_SUS_PATH` 必须开启
 
 ## 3. CLI（ksu_susfs）

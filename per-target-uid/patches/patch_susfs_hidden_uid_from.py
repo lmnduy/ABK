@@ -11,13 +11,13 @@ Usage:
     patch_susfs_hidden_uid_from.py <susfs4ksu_dir> <kernel_root>
 
 Adds:
-  * CMD_SUSFS_ADD_HIDDEN_UID_FROM = 0x55556 (kernel + ksu_susfs CLI)
+  * CMD_SUSFS_ADD_HIDDEN_UID_FROM = 0x55559 (kernel + ksu_susfs CLI)
   * ABK_HIDDEN_UID_FROM_HLIST + abk_hidden_uid_from_upsert()
   * bool susfs_uid_is_hidden_from(uid_t uid, uid_t caller)
   * susfs_add_hidden_uid_from(): supercall handler
   * ksu_susfs add_hidden_uid_from <hidden_uid> <target_uid>
   * rewires getpriority()/setpriority() to the caller-aware lookup
-  * injects the supercall dispatch case for 0x55556
+  * injects the supercall dispatch case for 0x55559
 
 Every missing or ambiguous anchor aborts with exit code 2 and an ::error::
 line.  Re-running is a no-op.
@@ -42,8 +42,8 @@ REL = {
     "clim": "ksu_susfs/jni/main.c",
 }
 
-DEF_ANCHOR = "#define " + GLOBAL_CMD + " 0x55555"
-DEF_LINE = "#define " + CMD + " 0x55556 /* ABK " + MARKER + " */\n"
+DEF_ANCHOR = "#define " + GLOBAL_CMD + " 0x55558"
+DEF_LINE = "#define " + CMD + " 0x55559 /* ABK " + MARKER + " */\n"
 
 HDR_PROTO_ANCHOR = "bool " + GLOBAL_LOOKUP + "(uid_t uid);"
 HDR_ADD = (
@@ -156,9 +156,6 @@ SRC_BLOCK = (
     "\n"
 )
 
-CLI_DEF_ANCHOR = "#define " + GLOBAL_CMD + " 0x55555"
-CLI_DEF_LINE = "#define " + CMD + " 0x55556 /* ABK " + MARKER + " */\n"
-
 CLI_STRUCT_ANCHOR = "struct st_susfs_hidden_uid {"
 CLI_STRUCT_ADD = (
     "/* ABK " + MARKER + ": add_hidden_uid_from ABI (must match include/linux/susfs.h) */\n"
@@ -250,7 +247,7 @@ DISPATCH_CASE = (
 )
 DISPATCH_GUARD = (
     "#ifndef " + CMD + "\n"
-    "#define " + CMD + " 0x55556\n"
+    "#define " + CMD + " 0x55559\n"
     "#endif\n"
 )
 DISPATCH_ANCHOR = "case " + GLOBAL_CMD + ":"
@@ -392,7 +389,6 @@ def patch_cli(root):
     path, text = load(root, "cli")
     if MARKER in text:
         return "skip", REL["cli"]
-    text = insert_after_line(text, CLI_DEF_ANCHOR, CLI_DEF_LINE, path, CLI_DEF_ANCHOR)
     text = sub_one(text, CLI_STRUCT_ANCHOR, CLI_STRUCT_ADD + CLI_STRUCT_ANCHOR, path, "hidden uid struct")
     text = insert_after_line(text, CLI_HELP_ANCHOR, CLI_HELP_ADD, path, "hidden uid help")
     text = sub_one(text, CLI_TAIL_ANCHOR, CLI_TAIL_ANCHOR + CLI_FN, path, "add_hidden_uid tail")
@@ -405,6 +401,11 @@ def patch_clih(root):
     if MARKER in text:
         return "skip", REL["clih"]
     text = insert_after_line(text, CLIH_ANCHOR, CLIH_ADD, path, CLIH_ANCHOR)
+    # The CLI is a separate build: the kernel header that apply_def() patches is not
+    # visible here, so the command id must be defined in this header as well,
+    # otherwise sus_path.c fails on an undefined CMD_SUSFS_ADD_HIDDEN_UID_FROM.
+    if DEF_LINE not in text:
+        text = text.replace(CLIH_ANCHOR, DEF_LINE + "\n" + CLIH_ANCHOR, 1)
     save(path, text)
     return "patch", REL["clih"]
 
@@ -466,7 +467,6 @@ def main():
     if not os.path.isdir(kernel_root):
         die("kernel root not found: " + kernel_root)
 
-    cli_only = os.environ.get("ABK_CLI_ONLY") == "1"
     results = [
         patch_def(susfs_root),
         patch_hdr(susfs_root),
@@ -474,11 +474,10 @@ def main():
         patch_cli(susfs_root),
         patch_clih(susfs_root),
         patch_clim(susfs_root),
+        patch_sys(kernel_root),
+        patch_dispatch(kernel_root),
     ]
-    if not cli_only:
-        results.append(patch_sys(kernel_root))
-        results.append(patch_dispatch(kernel_root))
-        results.extend(patch_tree(kernel_root))
+    results.extend(patch_tree(kernel_root))
     for state, name in results:
         print("[ABK] per-target hidden uid: " + state + " " + name)
 
@@ -502,19 +501,16 @@ def main():
         (CLI in scli, "sus_path.c CLI fn"),
         (CLI in sh, "sus_path.h CLI proto"),
         (CLI in sm, "main.c CLI dispatch"),
+        (LOOKUP in sys_text and "current_uid().val" in sys_text, "kernel/sys.c caller-aware hook"),
+        ((("case " + CMD + ":") in disp) and (HANDLER + "(arg);" in disp), "dispatch.c case"),
+        (CMD in tree_def, "tree susfs_def.h CMD"),
+        (HANDLER in tree_hdr and LOOKUP in tree_hdr, "tree susfs.h prototypes"),
+        ("ABK_HIDDEN_UID_FROM_HLIST" in tree_src and LOOKUP in tree_src, "tree susfs.c table+lookup"),
     ]
-    if not cli_only:
-        checks += [
-            (LOOKUP in sys_text and "current_uid().val" in sys_text, "kernel/sys.c caller-aware hook"),
-            ((("case " + CMD + ":") in disp) and (HANDLER + "(arg);" in disp), "dispatch.c case"),
-            (CMD in tree_def, "tree susfs_def.h CMD"),
-            (HANDLER in tree_hdr and LOOKUP in tree_hdr, "tree susfs.h prototypes"),
-            ("ABK_HIDDEN_UID_FROM_HLIST" in tree_src and LOOKUP in tree_src, "tree susfs.c table+lookup"),
-        ]
     bad = [name for ok, name in checks if not ok]
     if bad:
         die("per-target hidden uid self-check FAILED: " + ", ".join(bad))
-    print("[ABK] per-target hidden uid verified: " + CMD + " = 0x55556, "
+    print("[ABK] per-target hidden uid verified: " + CMD + " = 0x55559, "
           + LOOKUP + "(uid, current_uid()), add_hidden_uid_from CLI, sys.c + dispatch.c wired")
 
 

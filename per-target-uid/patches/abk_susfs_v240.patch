@@ -1,0 +1,812 @@
+diff --git a/kernel_patches/fs/susfs.c b/kernel_patches/fs/susfs.c
+index 601426e..d8eb520 100644
+--- a/kernel_patches/fs/susfs.c
++++ b/kernel_patches/fs/susfs.c
+@@ -20,6 +20,7 @@
+ #include <linux/workqueue.h>
+ #include <linux/fsnotify_backend.h>
+ #include <linux/jump_label.h>
++#include <linux/moduleparam.h> /* ABK SUS_PATH_APP_UID_GATE_ABK */
+ #include <linux/security.h>
+ #include <linux/bitmap.h>
+ #include <linux/limits.h>
+@@ -36,6 +37,33 @@ extern struct cred *ksu_cred;
+ extern int susfs_get_non_sus_mnt_id_from_mnt(struct mount *orig_mnt);
+ extern struct vfsmount *susfs_get_non_sus_vfsmnt_from_vfsmnt(struct vfsmount *vfsmnt);
+ 
++/* ABK SUS_PATH_APP_UID_GATE_ABK: sus_path hiding used to be gated on
++ * TIF_PROC_UMOUNTED (susfs_is_current_proc_umounted_app()).  ksu only sets
++ * that flag on processes it explicitly unmounted; on this build no app
++ * process ever carries it, so global (mode 0) and per-target (mode 1)
++ * sus_path entries never applied to any app.  The relaxed gate is
++ * any app-uid process outside the ksu domain:
++ *   - su / ksu tooling keeps the real view (unchanged),
++ *   - non-app uids (system, uid < 10000) are untouched,
++ *   - ordinary and isolated app processes (uid >= 10000) are hidden.
++ *
++ * Default: enabled.  Boot-time override, no kernel rebuild needed:
++ *     abk_sus_path_app_uid_gate=0
++ */
++static bool abk_sus_path_app_uid_gate __read_mostly = true;
++core_param(abk_sus_path_app_uid_gate, abk_sus_path_app_uid_gate, bool, 0644);
++
++static inline bool susfs_is_current_app_proc_target(void)
++{
++	if (unlikely(!READ_ONCE(abk_sus_path_app_uid_gate)))
++		return false;
++	if (susfs_is_current_ksu_domain())
++		return false;
++	if (!susfs_is_current_app_uid())
++		return false;
++	return true;
++}
++
+ #ifdef CONFIG_KSU_SUSFS_ENABLE_LOG
+ DEFINE_STATIC_KEY_TRUE(susfs_is_log_enabled);
+ #define SUSFS_LOGI(fmt, ...) if (static_branch_likely(&susfs_is_log_enabled)) pr_info("susfs:[%u][%d][%s] " fmt, current_uid().val, current->pid, __func__, ##__VA_ARGS__)
+@@ -227,6 +255,9 @@ static void susfs_restore_creds(struct cred *orig_cred) {
+ #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ DEFINE_STATIC_SRCU(susfs_srcu_sus_path_loop);
+ static DEFINE_MUTEX(susfs_mutex_lock_sus_path);
++static DEFINE_MUTEX(susfs_mutex_lock_sus_path_uid);
++static DEFINE_HASHTABLE(SUS_PATH_UID_HLIST, 12);
++static void susfs_sus_path_uid_upsert(struct inode *inode, int uid, int mode); /* ABK SUS_PATH_UID_HIDE_FROM_ABK */
+ static LIST_HEAD(LH_SUS_PATH_LOOP);
+ const struct qstr susfs_fake_qstr_name = QSTR_INIT("..5.u.S", 7); // used to re-test the dcache lookup, make sure you don't have file named like this!!
+ 
+@@ -263,6 +294,7 @@ void susfs_add_sus_path(void __user **user_info) {
+ 		}
+ 		set_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags);
+ 		set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
++		susfs_sus_path_uid_upsert(&fi->inode, info.uid, 0);
+ 		SUSFS_LOGI("flagged AS_FLAGS_SUS_PATH on pathname: '%s', fi->nodeid: %llu, fi->inode.i_ino: %lu, fi->inode.i_mapping->flags: 0x%lx\n", 
+ 					info.target_pathname, fi->nodeid, fi->inode.i_ino, fi->inode.i_mapping->flags);
+ 		info.err = 0;
+@@ -270,6 +302,7 @@ void susfs_add_sus_path(void __user **user_info) {
+ 	}
+ 
+ 	set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
++	susfs_sus_path_uid_upsert(inode, info.uid, 0);
+ 	SUSFS_LOGI("flagged AS_FLAGS_SUS_PATH on pathname: '%s', ino: '%lu', inode->i_mapping->flags: 0x%lx\n",
+ 				info.target_pathname, inode->i_ino, inode->i_mapping->flags);
+ 	info.err = 0;
+@@ -282,6 +315,67 @@ out_copy_to_user:
+ 	SUSFS_LOGI("CMD_SUSFS_ADD_SUS_PATH -> ret: %d\n", info.err);
+ }
+ 
++/* ABK SUS_PATH_UID_HIDE_FROM_ABK: hide one path from one specific uid only (no AS_FLAGS_SUS_PATH) */
++void susfs_add_sus_path_hide_from(void __user **user_info) {
++	struct st_susfs_sus_path info = {0};
++	struct path path;
++	struct inode *inode = NULL;
++	struct fuse_inode *fi = NULL;
++
++	if (copy_from_user(&info, (struct st_susfs_sus_path __user*)*user_info, sizeof(info))) {
++		info.err = -EFAULT;
++		goto out_copy_to_user;
++	}
++
++	if (info.uid < 0) {
++		SUSFS_LOGE("hide_from: invalid uid '%d'\n", info.uid);
++		info.err = -EINVAL;
++		goto out_copy_to_user;
++	}
++
++	info.err = kern_path(info.target_pathname, LOOKUP_FOLLOW, &path);
++	if (info.err) {
++		SUSFS_LOGE("failed opening file '%s'\n", info.target_pathname);
++		goto out_copy_to_user;
++	}
++
++	inode = d_backing_inode(path.dentry);
++	if (!inode || !inode->i_mapping) {
++		SUSFS_LOGE("inode || inode->i_mapping is NULL\n");
++		info.err = -ENOENT;
++		goto out_path_put_path;
++	}
++
++	if (inode->i_sb->s_magic == FUSE_SUPER_MAGIC) {
++		fi = get_fuse_inode(inode);
++		if (!fi || !fi->inode.i_mapping) {
++			SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
++			info.err = -ENOENT;
++			goto out_path_put_path;
++		}
++		set_bit(AS_FLAGS_SUS_PATH_HIDE_FROM, &fi->inode.i_mapping->flags);
++		set_bit(AS_FLAGS_SUS_PATH_HIDE_FROM, &inode->i_mapping->flags);
++		susfs_sus_path_uid_upsert(&fi->inode, info.uid, 1);
++		SUSFS_LOGI("flagged AS_FLAGS_SUS_PATH_HIDE_FROM on pathname: '%s', fi->inode.i_ino: %lu, uid: %d\n",
++					info.target_pathname, fi->inode.i_ino, info.uid);
++		info.err = 0;
++		goto out_path_put_path;
++	}
++
++	set_bit(AS_FLAGS_SUS_PATH_HIDE_FROM, &inode->i_mapping->flags);
++	susfs_sus_path_uid_upsert(inode, info.uid, 1);
++	SUSFS_LOGI("flagged AS_FLAGS_SUS_PATH_HIDE_FROM on pathname: '%s', ino: '%lu', uid: %d\n",
++				info.target_pathname, inode->i_ino, info.uid);
++	info.err = 0;
++out_path_put_path:
++	path_put(&path);
++out_copy_to_user:
++	if (copy_to_user(&((struct st_susfs_sus_path __user*)*user_info)->err, &info.err, sizeof(info.err))) {
++		info.err = -EFAULT;
++	}
++	SUSFS_LOGI("CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM -> ret: %d\n", info.err);
++}
++
+ void susfs_add_sus_path_loop(void __user **user_info) {
+ 	struct st_susfs_sus_path_list *new_list = NULL;
+ 	struct st_susfs_sus_path info = {0};
+@@ -304,6 +398,7 @@ void susfs_add_sus_path_loop(void __user **user_info) {
+ 	}
+ 	strscpy(new_list->info.target_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME - 1);
+ 	strscpy(new_list->target_pathname, info.target_pathname, SUSFS_MAX_LEN_PATHNAME - 1);
++	new_list->info.uid = info.uid;
+ 	INIT_LIST_HEAD(&new_list->list);
+ 	mutex_lock(&susfs_mutex_lock_sus_path);
+ 	list_add_tail_rcu(&new_list->list, &LH_SUS_PATH_LOOP);
+@@ -343,10 +438,12 @@ static void susfs_run_sus_path_loop(void) {
+ 				}
+ 				set_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags);
+ 				set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
++				susfs_sus_path_uid_upsert(&fi->inode, cursor->info.uid, 0);
+ 				SUSFS_LOGI("re-flag AS_FLAGS_SUS_PATH on path '%s', fi->inode.i_ino: '%lu', fi->inode.i_mapping->flags: 0x%lx\n",
+ 						cursor->target_pathname, fi->inode.i_ino, fi->inode.i_mapping->flags);
+ 			} else {
+ 				set_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags);
++				susfs_sus_path_uid_upsert(inode, cursor->info.uid, 0);
+ 				SUSFS_LOGI("re-flag AS_FLAGS_SUS_PATH on path '%s', inode->i_ino: '%lu', inode->i_mapping->flags: 0x%lx\n",
+ 						cursor->target_pathname, inode->i_ino, inode->i_mapping->flags);
+ 			}
+@@ -357,18 +454,292 @@ static void susfs_run_sus_path_loop(void) {
+ 	revert_creds(saved);
+ }
+ 
++static bool susfs_sus_path_uid_is_allowed(struct inode *inode) {
++	struct st_susfs_sus_path_hlist *entry = NULL;
++	bool allowed = false;
++
++	if (!inode)
++		return false;
++
++	rcu_read_lock();
++	hash_for_each_possible_rcu(SUS_PATH_UID_HLIST, entry, node, inode->i_ino) {
++		if (entry->target_ino == inode->i_ino &&
++			entry->target_dev == inode->i_sb->s_dev &&
++			entry->mode == 0 &&
++			entry->allowed_uid >= 0 &&
++			(uid_t)entry->allowed_uid == current_uid().val)
++		{
++			allowed = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++	return allowed;
++}
++
++/* ABK SUS_PATH_UID_HIDE_FROM_ABK: deny the path for one specific uid only */
++static bool susfs_sus_path_uid_is_denied(struct inode *inode) {
++	struct st_susfs_sus_path_hlist *entry = NULL;
++	bool denied = false;
++
++	if (!inode)
++		return false;
++
++	rcu_read_lock();
++	hash_for_each_possible_rcu(SUS_PATH_UID_HLIST, entry, node, inode->i_ino) {
++		if (entry->target_ino == inode->i_ino &&
++			entry->target_dev == inode->i_sb->s_dev &&
++			entry->mode == 1 &&
++			(uid_t)entry->allowed_uid == current_uid().val)
++		{
++			denied = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++	return denied;
++}
++
++static void susfs_sus_path_uid_upsert(struct inode *inode, int uid, int mode) {
++	struct st_susfs_sus_path_hlist *entry = NULL;
++	bool found = false;
++
++	if (!inode || uid < 0)
++		return;
+ 
++	mutex_lock(&susfs_mutex_lock_sus_path_uid);
++	hash_for_each_possible(SUS_PATH_UID_HLIST, entry, node, inode->i_ino) {
++		if (entry->target_ino == inode->i_ino &&
++			entry->target_dev == inode->i_sb->s_dev &&
++			entry->allowed_uid == uid)
++		{
++			entry->mode = mode;
++			found = true;
++			break;
++		}
++	}
++	if (!found) {
++		entry = kzalloc(sizeof(struct st_susfs_sus_path_hlist), GFP_KERNEL);
++		if (!entry) {
++			SUSFS_LOGE("failed allocating sus_path uid entry\n");
++			mutex_unlock(&susfs_mutex_lock_sus_path_uid);
++			return;
++		}
++		entry->target_ino = inode->i_ino;
++		entry->target_dev = inode->i_sb->s_dev;
++		entry->allowed_uid = uid;
++		entry->mode = mode;
++		hash_add_rcu(SUS_PATH_UID_HLIST, &entry->node, entry->target_ino);
++	}
++	SUSFS_LOGI("sus_path uid entry set: ino '%lu', dev '%u', uid '%d', mode '%d'\n",
++			inode->i_ino, inode->i_sb->s_dev, uid, mode);
++	mutex_unlock(&susfs_mutex_lock_sus_path_uid);
++}
++
++static inline bool is_i_uid_not_allowed(uid_t i_uid) {
++	return likely(current_uid().val != i_uid);
++}
++
++/* ABK SUSFS_HIDDEN_UID_ABK: RCU-safe set of uids whose existence must look dead
++ * to app processes.  Entries are add-only; the device scripts rebuild the
++ * set on every boot via ksu_susfs add_hidden_uid <uid>.
++ */
++/* ABK SUSFS_HIDDEN_UID_FROM_ABK: per-target hidden uid set.
++ * Hiding uid X from app Y must not change what app Z sees, so entries are
++ * keyed by (uid, target_uid) and the lookup takes the caller from
++ * current_uid().  Add-only; rebuilt by the device scripts every boot.
++ */
++static DEFINE_HASHTABLE(ABK_HIDDEN_UID_FROM_HLIST, 8);
++static DEFINE_MUTEX(abk_hidden_uid_from_mutex);
++
++static int abk_hidden_uid_from_upsert(uid_t uid, uid_t target_uid)
++{
++	struct st_susfs_hidden_uid_from_hlist *entry = NULL;
++	struct st_susfs_hidden_uid_from_hlist *new_entry = NULL;
++
++	mutex_lock(&abk_hidden_uid_from_mutex);
++	hash_for_each_possible(ABK_HIDDEN_UID_FROM_HLIST, entry, node, uid) {
++		if (entry->uid == uid && entry->target_uid == target_uid) {
++			mutex_unlock(&abk_hidden_uid_from_mutex);
++			return 0;
++		}
++	}
++
++	new_entry = kzalloc(sizeof(*new_entry), GFP_KERNEL);
++	if (!new_entry) {
++		mutex_unlock(&abk_hidden_uid_from_mutex);
++		return -ENOMEM;
++	}
++	new_entry->uid = uid;
++	new_entry->target_uid = target_uid;
++	hash_add_rcu(ABK_HIDDEN_UID_FROM_HLIST, &new_entry->node, uid);
++	mutex_unlock(&abk_hidden_uid_from_mutex);
++
++	SUSFS_LOGI("hidden uid from set: uid '%u' hidden from '%u'\n", uid, target_uid);
++	return 0;
++}
++
++bool susfs_uid_is_hidden_from(uid_t uid, uid_t caller)
++{
++	struct st_susfs_hidden_uid_from_hlist *entry = NULL;
++	bool hidden = false;
++
++	if (unlikely(!READ_ONCE(abk_sus_path_app_uid_gate)))
++		return false;
++	if (susfs_is_current_ksu_domain())
++		return false;
++	if (!susfs_is_current_app_uid())
++		return false;
++	if (uid < 10000 || caller < 10000)
++		return false;
++
++	rcu_read_lock();
++	hash_for_each_possible_rcu(ABK_HIDDEN_UID_FROM_HLIST, entry, node, uid) {
++		if (entry->uid == uid && entry->target_uid == caller) {
++			hidden = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++
++	return hidden;
++}
++
++void susfs_add_hidden_uid_from(void __user **user_info)
++{
++	struct st_susfs_hidden_uid_from info = {0};
++
++	if (copy_from_user(&info, (struct st_susfs_hidden_uid_from __user *)*user_info, sizeof(info))) {
++		info.err = -EFAULT;
++		goto out_copy_to_user;
++	}
++
++	if (info.uid < 10000 || info.target_uid < 10000) {
++		SUSFS_LOGE("hidden uid from: rejecting non-app uid '%u' -> '%u'\n", info.uid, info.target_uid);
++		info.err = -EINVAL;
++		goto out_copy_to_user;
++	}
++
++	info.err = abk_hidden_uid_from_upsert(info.uid, info.target_uid);
++	SUSFS_LOGI("CMD_SUSFS_ADD_HIDDEN_UID_FROM -> ret: %d, uid: '%u', target: '%u'\n",
++		   info.err, info.uid, info.target_uid);
++
++out_copy_to_user:
++	if (copy_to_user(&((struct st_susfs_hidden_uid_from __user *)*user_info)->err,
++			 &info.err, sizeof(info.err)))
++		info.err = -EFAULT;
++}
++
++static DEFINE_HASHTABLE(ABK_HIDDEN_UID_HLIST, 8);
++static DEFINE_MUTEX(abk_hidden_uid_mutex);
++
++static int abk_hidden_uid_upsert(uid_t uid)
++{
++	struct st_susfs_hidden_uid_hlist *entry = NULL;
++	struct st_susfs_hidden_uid_hlist *new_entry = NULL;
++
++	mutex_lock(&abk_hidden_uid_mutex);
++	hash_for_each_possible(ABK_HIDDEN_UID_HLIST, entry, node, uid) {
++		if (entry->uid == uid) {
++			mutex_unlock(&abk_hidden_uid_mutex);
++			return 0;
++		}
++	}
++
++	new_entry = kzalloc(sizeof(*new_entry), GFP_KERNEL);
++	if (!new_entry) {
++		mutex_unlock(&abk_hidden_uid_mutex);
++		return -ENOMEM;
++	}
++	new_entry->uid = uid;
++	hash_add_rcu(ABK_HIDDEN_UID_HLIST, &new_entry->node, uid);
++	mutex_unlock(&abk_hidden_uid_mutex);
++
++	SUSFS_LOGI("hidden uid set: added uid '%u'\n", uid);
++	return 0;
++}
++
++/* Same gate as the sus_path app-uid gate: su/ksu tooling and non-app uids
++ * (uid < 10000) keep the full truth.  READ_ONCE/kill switch are the ones
++ * installed by patch_susfs_app_uid_gate.py.
++ */
++bool susfs_uid_is_hidden(uid_t uid)
++{
++	struct st_susfs_hidden_uid_hlist *entry = NULL;
++	bool hidden = false;
++
++	if (unlikely(!READ_ONCE(abk_sus_path_app_uid_gate)))
++		return false;
++	if (susfs_is_current_ksu_domain())
++		return false;
++	if (!susfs_is_current_app_uid())
++		return false;
++	if (uid < 10000)
++		return false;
++
++	rcu_read_lock();
++	hash_for_each_possible_rcu(ABK_HIDDEN_UID_HLIST, entry, node, uid) {
++		if (entry->uid == uid) {
++			hidden = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++
++	return hidden;
++}
++
++void susfs_add_hidden_uid(void __user **user_info)
++{
++	struct st_susfs_hidden_uid info = {0};
++
++	if (copy_from_user(&info, (struct st_susfs_hidden_uid __user *)*user_info, sizeof(info))) {
++		info.err = -EFAULT;
++		goto out_copy_to_user;
++	}
++
++	if (info.uid < 10000) {
++		SUSFS_LOGE("hidden uid: rejecting non-app uid '%u'\n", info.uid);
++		info.err = -EINVAL;
++		goto out_copy_to_user;
++	}
++
++	info.err = abk_hidden_uid_upsert(info.uid);
++	SUSFS_LOGI("CMD_SUSFS_ADD_HIDDEN_UID -> ret: %d, uid: '%u'\n", info.err, info.uid);
++
++out_copy_to_user:
++	if (copy_to_user(&((struct st_susfs_hidden_uid __user *)*user_info)->err,
++			 &info.err, sizeof(info.err)))
++		info.err = -EFAULT;
++}
++
++/* - Please note that path inside /sdcard will be still visible to MediaProvider module,
++ *   since the uid of path like /sdcard/TWRP will be the uid of your MediaProvider module.
++ */
+ bool susfs_is_uid_allowed_for_sus_path(uid_t uid);
+ 
+ __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)
+ {
+ 	uid_t uid = current_uid().val % 100000;
+ 	struct fuse_inode *fi = NULL;
++	struct inode *sus_inode = NULL;
++	uid_t sus_i_uid;
+ 
+ 	if (uid < 10000) {
+ 		return false;
+ 	}
+ 
++	/* ABK: keep the old app-uid gate semantics: ksu tooling keeps truth */
++	if (susfs_is_current_ksu_domain())
++		return false;
++
++	/* ABK SUSFS_NEW_UID_FILTER_ABK: upstream sus_path_uid_filter is the
++	 * "listed apps see every sus_path" switch.  Check it before the per-target
++	 * deny below so an explicitly allowed uid always gets the full view.
++	 */
++	if (susfs_is_uid_allowed_for_sus_path(uid))
++		return false;
++
+ 	if (!inode->i_mapping) {
+ 		SUSFS_LOGE("inode->i_mapping is NULL\n");
+ 		return false;
+@@ -380,20 +751,27 @@ __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode)
+ 			SUSFS_LOGE("fi || fi->inode.i_mapping is NULL\n");
+ 			return false;
+ 		}
+-
+-		if (unlikely(test_bit(AS_FLAGS_SUS_PATH, &fi->inode.i_mapping->flags) &&
+-			likely(!susfs_is_uid_allowed_for_sus_path(uid))))
+-		{
+-			//SUSFS_LOGI("hiding path with ino '%lu'\n", inode->i_ino);
+-			return true;
+-		}
++		sus_inode = &fi->inode;
++	} else {
++		sus_inode = inode;
++	}
++	/* ABK SUS_PATH_UID_HIDE_FROM_ABK: per-target hide-from-uid deny fast path */
++	if (unlikely(test_bit(AS_FLAGS_SUS_PATH_HIDE_FROM, &sus_inode->i_mapping->flags) &&
++		susfs_sus_path_uid_is_denied(sus_inode))) {
++		SUSFS_LOGI("hiding path with ino '%lu' from uid '%u'\n", inode->i_ino, current_uid().val);
++		return true;
++	}
++	if (!test_bit(AS_FLAGS_SUS_PATH, &sus_inode->i_mapping->flags)) {
+ 		return false;
+ 	}
+-
+-	if (unlikely(test_bit(AS_FLAGS_SUS_PATH, &inode->i_mapping->flags) &&
+-		likely(!susfs_is_uid_allowed_for_sus_path(uid))))
+-	{
+-		//SUSFS_LOGI("hiding path with ino '%lu'\n", inode->i_ino);
++	sus_i_uid = sus_inode->i_uid.val;
++	/* the visible-to-uid entry keeps the path visible for that uid */
++	if (susfs_sus_path_uid_is_allowed(sus_inode)) {
++		return false;
++	}
++	/* hide from app uids that do not own the path */
++	if (is_i_uid_not_allowed(sus_i_uid)) {
++		SUSFS_LOGI("hiding path with ino '%lu'\n", inode->i_ino);
+ 		return true;
+ 	}
+ 
+diff --git a/kernel_patches/include/linux/susfs.h b/kernel_patches/include/linux/susfs.h
+index a58550d..c228fc0 100644
+--- a/kernel_patches/include/linux/susfs.h
++++ b/kernel_patches/include/linux/susfs.h
+@@ -3,6 +3,7 @@
+ 
+ #include <linux/version.h>
+ #include <linux/types.h>
++#include <linux/uidgid.h> /* ABK SUSFS_HIDDEN_UID_ABK */
+ #include <linux/utsname.h>
+ #include <linux/hashtable.h>
+ #include <linux/path.h>
+@@ -36,15 +37,35 @@ enum UID_SCHEME {
+ #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ struct st_susfs_sus_path {
+ 	char                                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
++	int                                     uid; /* uid allowed to still see this path, -1 = nobody */
+ 	int                                     err;
+ };
+ 
++struct st_susfs_sus_path_hlist {
++	struct hlist_node                       node;
++	unsigned long                           target_ino;
++	unsigned long                           target_dev;
++	int                                     allowed_uid;
++	int                                     mode; /* ABK SUS_PATH_UID_HIDE_FROM_ABK: 0=allow(visible), 1=deny(hidden) */
++};
++
+ struct st_susfs_sus_path_list {
+ 	struct list_head                        list;
+ 	struct st_susfs_sus_path                info;
+ 	char                                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
+ };
+ 
++/* ABK SUSFS_HIDDEN_UID_ABK: userspace ABI for the hidden-uid oracle set */
++struct st_susfs_hidden_uid {
++	uid_t                                   uid;
++	int                                     err;
++};
++
++struct st_susfs_hidden_uid_hlist {
++	struct hlist_node                       node;
++	uid_t                                   uid;
++};
++
+ /* sus_path uid filter */
+ struct st_susfs_sus_path_uid_filter {
+ 	char                                    app_strings[SUSFS_APP_STR_BUF_SIZE];
+@@ -200,6 +221,25 @@ struct st_susfs_version {
+ #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+ void susfs_add_sus_path(void __user **user_info);
+ void susfs_add_sus_path_loop(void __user **user_info);
++void susfs_add_hidden_uid(void __user **user_info); /* ABK SUSFS_HIDDEN_UID_ABK */
++bool susfs_uid_is_hidden(uid_t uid); /* ABK SUSFS_HIDDEN_UID_ABK */
++
++/* ABK SUSFS_HIDDEN_UID_FROM_ABK: per-target hidden uid ABI */
++struct st_susfs_hidden_uid_from {
++	uid_t                                   uid;
++	uid_t                                   target_uid;
++	int                                     err;
++};
++
++struct st_susfs_hidden_uid_from_hlist {
++	struct hlist_node                       node;
++	uid_t                                   uid;
++	uid_t                                   target_uid;
++};
++
++void susfs_add_hidden_uid_from(void __user **user_info); /* ABK SUSFS_HIDDEN_UID_FROM_ABK */
++bool susfs_uid_is_hidden_from(uid_t uid, uid_t caller); /* ABK SUSFS_HIDDEN_UID_FROM_ABK */
++void susfs_add_sus_path_hide_from(void __user **user_info); /* ABK SUS_PATH_UID_HIDE_FROM_ABK */
+ void susfs_set_sus_path_uid_filter(void __user **user_info);
+ void susfs_parse_sus_path_app_strings(void);
+ #endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH
+diff --git a/kernel_patches/include/linux/susfs_def.h b/kernel_patches/include/linux/susfs_def.h
+index dab60eb..8dc549d 100644
+--- a/kernel_patches/include/linux/susfs_def.h
++++ b/kernel_patches/include/linux/susfs_def.h
+@@ -16,6 +16,9 @@
+ #define CMD_SUSFS_SET_SDCARD_ROOT_PATH 0x55552 /* deprecated */
+ #define CMD_SUSFS_ADD_SUS_PATH_LOOP 0x55553
+ #define CMD_SUSFS_SET_SUS_PATH_UID_FILTER 0x55554
++#define CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM 0x55557 /* ABK SUS_PATH_UID_HIDE_FROM_ABK (renumbered: 0x55554 is upstream) */
++#define CMD_SUSFS_ADD_HIDDEN_UID 0x55558 /* ABK SUSFS_HIDDEN_UID_ABK (renumbered) */
++#define CMD_SUSFS_ADD_HIDDEN_UID_FROM 0x55559 /* ABK SUSFS_HIDDEN_UID_FROM_ABK */
+ #define CMD_SUSFS_ADD_SUS_MOUNT 0x55560 /* deprecated */
+ #define CMD_SUSFS_HIDE_SUS_MNTS_FOR_NON_SU_PROCS 0x55561
+ #define CMD_SUSFS_UMOUNT_FOR_ZYGOTE_ISO_SERVICE 0x55562 /* deprecated */
+@@ -76,6 +79,7 @@
+ #define TIF_PROC_UMOUNTED_FOR_ZYGOTE_NEXT 35
+ 
+ #define AS_FLAGS_SUS_PATH 33
++#define AS_FLAGS_SUS_PATH_HIDE_FROM 37 /* ABK SUS_PATH_UID_HIDE_FROM_ABK */
+ #define AS_FLAGS_SUS_MOUNT 34
+ #define AS_FLAGS_SUS_KSTAT 35
+ #define AS_FLAGS_OPEN_REDIRECT 36
+diff --git a/ksu_susfs/jni/main.c b/ksu_susfs/jni/main.c
+index 516bfd2..f5cecee 100644
+--- a/ksu_susfs/jni/main.c
++++ b/ksu_susfs/jni/main.c
+@@ -48,6 +48,13 @@ int main(int argc, char *argv[]) {
+ 		return set_sus_path_uid_filter(argc, argv);
+ 	if (!strcmp(argv[1], "add_sus_path_loop"))
+ 		return add_sus_path_loop(argc, argv);
++	if (!strcmp(argv[1], "add_hidden_uid"))
++		return add_hidden_uid(argc, argv);
++	/* ABK SUSFS_HIDDEN_UID_FROM_ABK */
++	if (!strcmp(argv[1], "add_hidden_uid_from"))
++		return add_hidden_uid_from(argc, argv);
++	if (!strcmp(argv[1], "add_sus_path_hide_from"))
++		return add_sus_path_hide_from(argc, argv);
+ 	if (!strcmp(argv[1], "hide_sus_mnts_for_non_su_procs"))
+ 		return hide_sus_mnts_for_non_su_procs(argc, argv);
+ 	if (!strcmp(argv[1], "add_sus_map"))
+diff --git a/ksu_susfs/jni/features/sus_path.c b/ksu_susfs/jni/features/sus_path.c
+index a3e0990..becff50 100644
+--- a/ksu_susfs/jni/features/sus_path.c
++++ b/ksu_susfs/jni/features/sus_path.c
+@@ -11,24 +11,53 @@
+ 
+ #define CMD_SUSFS_ADD_SUS_PATH 0x55550
+ #define CMD_SUSFS_ADD_SUS_PATH_LOOP 0x55553
++#define CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM 0x55557 /* ABK SUS_PATH_UID_HIDE_FROM_ABK */
++#define CMD_SUSFS_ADD_HIDDEN_UID 0x55558 /* ABK SUSFS_HIDDEN_UID_ABK */
+ 
+ struct st_susfs_sus_path {
+ 	char                    target_pathname[SUSFS_MAX_LEN_PATHNAME];
++	int                     uid; /* -1 = hidden from every non-su app proc, else this uid keeps seeing it */
++	int                     err;
++};
++
++/* ABK SUSFS_HIDDEN_UID_ABK: add_hidden_uid ABI (must match include/linux/susfs.h) */
++/* ABK SUSFS_HIDDEN_UID_FROM_ABK: add_hidden_uid_from ABI (must match include/linux/susfs.h) */
++struct st_susfs_hidden_uid_from {
++	unsigned int            uid;
++	unsigned int            target_uid;
++	int                     err;
++};
++
++struct st_susfs_hidden_uid {
++	unsigned int            uid;
+ 	int                     err;
+ };
+ 
+ void sus_path_print_help(void){
+-	log("    add_sus_path </path/of/file_or_directory>\n");
++	log("    add_sus_path </path/of/file_or_directory> [visible_uid]\n");
+ 	log("      |--> Added path and all its sub-paths will be hidden for umounted app process from several syscalls\n");
+ 	log("      |--> Please be reminded that if the target path has upper mounts then make sure the proper layer is added, otherwise it may not be effective for the target process.\n");
+ 	log("      * Important Notes *\n");
+ 	log("      - Only effective for umounted process with uid >= 10000\n");
++	log("      - [visible_uid]: optional, that single uid keeps seeing the path (owner app of a hidden package). Default -1 = hidden from all.\n");
+ 	log("\n");
+-	log("    add_sus_path_loop </path/of/file_or_directory>\n");
++	log("    add_sus_path_loop </path/of/file_or_directory> [visible_uid]\n");
+ 	log("      |--> The only difference to add_sus_path is that the added sus_path via this cli will be flagged as SUS_PATH again for the app process when it is being spawned by zygote and marked umounted\n");
+ 	log("      |--> Also it does not check if the path is existed or not, instead it checks for empty string only, so be careful what to add.\n");
+ 	log("      * Important Notes *\n");
+ 	log("      - Only effective for umounted process with uid >= 10000\n");
++	log("      - [visible_uid]: optional, that single uid keeps seeing the path (owner app of a hidden package). Default -1 = hidden from all.\n");
++	log("    add_sus_path_hide_from </path/of/file_or_directory> <uid>\n");
++	log("      |--> Added path and all its sub-paths are hidden ONLY from the given uid, other app procs still see it (per-target hide)\n");
++	log("      |--> <uid> is REQUIRED; combine with add_sus_path to hide a path from everyone except one uid\n");
++	log("      * Important Notes *\n");
++	log("      - Only effective for umounted process with uid >= 10000\n");
++	log("    add_hidden_uid <uid>\n");
++	log("      |--> Marks a user id as hidden: getpriority(PRIO_USER, uid) / setpriority(PRIO_USER, uid, ...) return ESRCH to app processes\n");
++	log("      |--> su / ksu domain and uid < 10000 keep the real answer\n");
++	log("    add_hidden_uid_from <hidden_uid> <target_uid>\n");
++	log("      |--> Hides <hidden_uid> ONLY from processes running as <target_uid>\n");
++	log("      |--> other apps keep the real answer (no global uid distortion)\n");
+ 	log("\n");
+ }
+ 
+@@ -41,7 +70,7 @@ int add_sus_path(int argc, char *argv[]) {
+ 	struct st_susfs_sus_path info = {0};
+ 	char resolved_pathname[PATH_MAX];
+ 
+-	if (argc != 3) {
++	if (argc != 3 && argc != 4) {
+ 		print_help();
+ 		return -EINVAL;
+ 	}
+@@ -57,6 +86,10 @@ int add_sus_path(int argc, char *argv[]) {
+ 	}
+ 
+ 	strncpy(info.target_pathname, resolved_pathname, SUSFS_MAX_LEN_PATHNAME-1);
++	info.uid = -1;
++	if (argc == 4) {
++		info.uid = (int)strtol(argv[3], NULL, 10);
++	}
+ 	info.err = ERR_CMD_NOT_SUPPORTED;
+ 	syscall(SYS_reboot, KSU_INSTALL_MAGIC1, SUSFS_MAGIC, CMD_SUSFS_ADD_SUS_PATH, &info);
+ 	PRT_MSG_IF_CMD_NOT_SUPPORTED(info.err, CMD_SUSFS_ADD_SUS_PATH);
+@@ -66,7 +99,7 @@ int add_sus_path(int argc, char *argv[]) {
+ int add_sus_path_loop(int argc, char *argv[]) {
+ 	struct st_susfs_sus_path info = {0};
+ 
+-	if (argc != 3) {
++	if (argc != 3 && argc != 4) {
+ 		print_help();
+ 		return -EINVAL;
+ 	}
+@@ -77,8 +110,98 @@ int add_sus_path_loop(int argc, char *argv[]) {
+ 	}
+ 
+ 	strncpy(info.target_pathname, argv[2], SUSFS_MAX_LEN_PATHNAME-1);
++	info.uid = -1;
++	if (argc == 4) {
++		info.uid = (int)strtol(argv[3], NULL, 10);
++	}
+ 	info.err = ERR_CMD_NOT_SUPPORTED;
+ 	syscall(SYS_reboot, KSU_INSTALL_MAGIC1, SUSFS_MAGIC, CMD_SUSFS_ADD_SUS_PATH_LOOP, &info);
+ 	PRT_MSG_IF_CMD_NOT_SUPPORTED(info.err, CMD_SUSFS_ADD_SUS_PATH_LOOP);
+ 	return info.err;
+ }
++
++int add_hidden_uid(int argc, char *argv[]) {
++	struct st_susfs_hidden_uid info = {0};
++	char *end = NULL;
++	unsigned long uid;
++
++	if (argc != 3) {
++		print_help();
++		return -EINVAL;
++	}
++
++	errno = 0;
++	uid = strtoul(argv[2], &end, 10);
++	if (errno || !end || *end != '\0' || uid < 10000 || uid > 0xffffffffUL) {
++		log("[-] invalid uid: %s\n", argv[2]);
++		return -EINVAL;
++	}
++
++	info.uid = (unsigned int)uid;
++	info.err = ERR_CMD_NOT_SUPPORTED;
++	syscall(SYS_reboot, KSU_INSTALL_MAGIC1, SUSFS_MAGIC, CMD_SUSFS_ADD_HIDDEN_UID, &info);
++	PRT_MSG_IF_CMD_NOT_SUPPORTED(info.err, CMD_SUSFS_ADD_HIDDEN_UID);
++	return info.err;
++}
++
++int add_hidden_uid_from(int argc, char *argv[]) {
++	struct st_susfs_hidden_uid_from info = {0};
++	char *end = NULL;
++	unsigned long uid, target_uid;
++
++	if (argc != 4) {
++		print_help();
++		return -EINVAL;
++	}
++
++	errno = 0;
++	uid = strtoul(argv[2], &end, 10);
++	if (errno || !end || *end != '\0' || uid < 10000 || uid > 0xffffffffUL) {
++		log("[-] invalid hidden uid: %s\n", argv[2]);
++		return -EINVAL;
++	}
++	errno = 0;
++	target_uid = strtoul(argv[3], &end, 10);
++	if (errno || !end || *end != '\0' || target_uid < 10000 || target_uid > 0xffffffffUL) {
++		log("[-] invalid target uid: %s\n", argv[3]);
++		return -EINVAL;
++	}
++
++	info.uid = (unsigned int)uid;
++	info.target_uid = (unsigned int)target_uid;
++	info.err = ERR_CMD_NOT_SUPPORTED;
++	syscall(SYS_reboot, KSU_INSTALL_MAGIC1, SUSFS_MAGIC, CMD_SUSFS_ADD_HIDDEN_UID_FROM, &info);
++	PRT_MSG_IF_CMD_NOT_SUPPORTED(info.err, CMD_SUSFS_ADD_HIDDEN_UID_FROM);
++	return info.err;
++}
++
++int add_sus_path_hide_from(int argc, char *argv[]) {
++	struct st_susfs_sus_path info = {0};
++	char resolved_pathname[PATH_MAX];
++
++	if (argc != 4) {
++		print_help();
++		return -EINVAL;
++	}
++
++	if (*argv[2] == '\0') {
++		log("[-] argv[2] is empty'\n");
++		return -EINVAL;
++	}
++
++	if (!realpath(argv[2], resolved_pathname)) {
++		log("[-] failed to get realpath from path: %s\n", argv[2]);
++		return errno;
++	}
++
++	info.uid = (int)strtol(argv[3], NULL, 10);
++	if (info.uid < 0) {
++		log("[-] invalid uid: %s\n", argv[3]);
++		return -EINVAL;
++	}
++	strncpy(info.target_pathname, resolved_pathname, SUSFS_MAX_LEN_PATHNAME-1);
++	info.err = ERR_CMD_NOT_SUPPORTED;
++	syscall(SYS_reboot, KSU_INSTALL_MAGIC1, SUSFS_MAGIC, CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM, &info);
++	PRT_MSG_IF_CMD_NOT_SUPPORTED(info.err, CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM);
++	return info.err;
++}
+diff --git a/ksu_susfs/jni/features/sus_path.h b/ksu_susfs/jni/features/sus_path.h
+index 4585be5..16047e6 100644
+--- a/ksu_susfs/jni/features/sus_path.h
++++ b/ksu_susfs/jni/features/sus_path.h
+@@ -4,6 +4,11 @@
+ void sus_path_print_help(void);
+ int add_sus_path(int argc, char *argv[]);
+ int add_sus_path_loop(int argc, char *argv[]);
++#define CMD_SUSFS_ADD_HIDDEN_UID_FROM 0x55559 /* ABK SUSFS_HIDDEN_UID_FROM_ABK */
++
++int add_hidden_uid(int argc, char *argv[]); /* ABK SUSFS_HIDDEN_UID_ABK */
++int add_hidden_uid_from(int argc, char *argv[]); /* ABK SUSFS_HIDDEN_UID_FROM_ABK */
++int add_sus_path_hide_from(int argc, char *argv[]); /* ABK SUS_PATH_UID_HIDE_FROM_ABK */
+ 
+ #endif // #ifndef SUS_PATH_H
+ 

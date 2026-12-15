@@ -74,7 +74,8 @@ proc sysfs configfs bpf tracefs debugfs fuse fuseblk overlay
 
 ## 5. SELinux 上下文隐藏（`patch_abk_selinux_ctx_hide.py`）
 
-`selinux_inode_setxattr()` 对 app uid（≥ 10000）的 `security.selinux` 重打标签请求做前缀检查：
+`selinux_inode_setxattr()` 与 SUSFS v2.4.0 的 `susfs_selinux_inode_setxattr()` 对 app uid（≥ 10000）的
+`security.selinux` 重打标签请求做前缀检查：
 
 ```
 u:r:ksu:、u:object_r:ksu_file:、u:object_r:ksu_data_file:、
@@ -93,6 +94,8 @@ u:object_r:zygisk_file:、u:object_r:yukizygisk_file:、u:r:kp:
 
 `CAP_MAC_ADMIN` 调用者保留原生强制解析路径；**KSU allowlist 里的应用**不受此检查影响
 （`__ksu_is_allow_uid_for_current()`），root 应用/root 工具看到完整策略视图。
+BakaSU 的 `ksu_handle_selinux_inode_setxattr()` LSM hook 也加了同一个 allowlist 豁免，
+确保 allowlist 应用不会被内核自带的 selinux_hide 路径拦下。
 
 ## 内核参数
 
@@ -151,4 +154,26 @@ u:object_r:zygisk_file:、u:object_r:yukizygisk_file:、u:r:kp:
 - **验证**：提交 `f4399bf`（SELinux 修复，run `49221471492`）后 Duck 的 SELinux 卡片恢复正常；
   提交 `914ec86`（run `49227246800`）为 maps/SELinux 两处补上 allowlist 豁免，
   刷入后 Duck 复测无回归、MT 管理器终端正常，普通 app 的 maps 过滤与 SELinux 拒绝行为不变。
+
+### 2026-12-15 — SUSFS v2.4.0 + BakaSU 963810b 大更新（隐藏业务不变）
+
+- **升级**：SUSFS `v2.3.0 (a0ac906)` → `v2.4.0 (fda3dab)`；KSU `516d3e87` → 官方
+  `Baka-SU/BakaSU 963810b7a14406599ced98b8d64107921b01a951`（`4.2.0-rc3-138-g963810b7`）。
+  管理器改用官方仓库同 commit 构建的 official 签名 APK。
+- **补丁整理**：之前分散的 `60_add_per_uid_sus_path.patch` + `patch_susfs_hide_from_uid.py`
+  + `patch_susfs_hidden_uid.py` + `patch_susfs_app_uid_gate.py` 合并成一份
+  `patches/abk_susfs_v240.patch`（三方合并旧 ABK 改动到 v2.4.0；包含 per-UID sus_path、
+  per-target hide_from、global/per-target hidden uid、app-uid 门控 helper 与 CLI）。
+- **采用新特性**：上游 `sus_path_uid_filter`（`0x55554`）作为全局“白名单可见所有 sus_path”
+  开关并入 `susfs_is_inode_sus_path()`；ABK 自己的命令改号到
+  `0x55557/0x55558/0x55559`，避免与上游冲突；BakaSU 已内置 `sus_type` 注册，旧注册步骤自动跳过。
+- **SELinux**：`patch_abk_selinux_ctx_hide.py` 同时修改 `selinux_inode_setxattr()` 与 SUSFS
+  v2.4.0 的 `susfs_selinux_inode_setxattr()`，并在 BakaSU
+  `ksu_handle_selinux_inode_setxattr()` 加入 KSU allowlist 豁免；该步骤移到 SUSFS 补丁之后。
+- **保留行为**：per-UID/per-target 隐藏、readdir/statfs/mountinfo 一致性、/dev debugfs 隐藏、
+  ENOENT 映射、app 可见性加固、jit-cache 过滤、KSU allowlist 完整视图均保持不变；只适配了
+  v2.4.0 的新锚点（`__attribute__((hot))`、`#endif` 注释、移除的 `susfs_get_data_path` 等）。
+- **验证**：ABK 构建 run `49489733224` 成功（内核 `ab10019391`，SUSFS 2.4.0）；
+  官方管理器 `BakaSU-Manager(35309)` 安装后“非官方管理器”提示消失、root 与 AK3 按钮恢复；
+  HMA-susfs 同步到 v2.4.0 并重建 `ksu_susfs`（run `49498086855`）后，隐藏应用列表检测恢复通过。
 
