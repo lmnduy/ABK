@@ -348,7 +348,11 @@ jobs:
                 curl -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/builtin/kernel/setup.sh" | bash -s builtin
                 ;;
               BakaSU)
-                curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s main
+                setup_script="$(mktemp)"
+              curl -fLSs "https://raw.githubusercontent.com/lmnduy/BakaSU/main/kernel/setup.sh" -o "$setup_script"
+              sed -i 's#https://github.com/Baka-SU/BakaSU#https://github.com/lmnduy/BakaSU#g' "$setup_script"
+              bash "$setup_script" main
+              rm -f "$setup_script"
                 ;;
               *)
                 echo "::error::未知 KSU 变体: $KSU_VARIANT"

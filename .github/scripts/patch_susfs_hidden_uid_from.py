@@ -11,13 +11,13 @@ Usage:
     patch_susfs_hidden_uid_from.py <susfs4ksu_dir> <kernel_root>
 
 Adds:
-  * CMD_SUSFS_ADD_HIDDEN_UID_FROM = 0x55556 (kernel + ksu_susfs CLI)
+  * CMD_SUSFS_ADD_HIDDEN_UID_FROM = 0x55559 (kernel + ksu_susfs CLI)
   * ABK_HIDDEN_UID_FROM_HLIST + abk_hidden_uid_from_upsert()
   * bool susfs_uid_is_hidden_from(uid_t uid, uid_t caller)
   * susfs_add_hidden_uid_from(): supercall handler
   * ksu_susfs add_hidden_uid_from <hidden_uid> <target_uid>
   * rewires getpriority()/setpriority() to the caller-aware lookup
-  * injects the supercall dispatch case for 0x55556
+  * injects the supercall dispatch case for 0x55559
 
 Every missing or ambiguous anchor aborts with exit code 2 and an ::error::
 line.  Re-running is a no-op.
@@ -42,8 +42,8 @@ REL = {
     "clim": "ksu_susfs/jni/main.c",
 }
 
-DEF_ANCHOR = "#define " + GLOBAL_CMD + " 0x55555"
-DEF_LINE = "#define " + CMD + " 0x55556 /* ABK " + MARKER + " */\n"
+DEF_ANCHOR = "#define " + GLOBAL_CMD + " 0x55558"
+DEF_LINE = "#define " + CMD + " 0x55559 /* ABK " + MARKER + " */\n"
 
 HDR_PROTO_ANCHOR = "bool " + GLOBAL_LOOKUP + "(uid_t uid);"
 HDR_ADD = (
@@ -247,7 +247,7 @@ DISPATCH_CASE = (
 )
 DISPATCH_GUARD = (
     "#ifndef " + CMD + "\n"
-    "#define " + CMD + " 0x55556\n"
+    "#define " + CMD + " 0x55559\n"
     "#endif\n"
 )
 DISPATCH_ANCHOR = "case " + GLOBAL_CMD + ":"
@@ -510,7 +510,7 @@ def main():
     bad = [name for ok, name in checks if not ok]
     if bad:
         die("per-target hidden uid self-check FAILED: " + ", ".join(bad))
-    print("[ABK] per-target hidden uid verified: " + CMD + " = 0x55556, "
+    print("[ABK] per-target hidden uid verified: " + CMD + " = 0x55559, "
           + LOOKUP + "(uid, current_uid()), add_hidden_uid_from CLI, sys.c + dispatch.c wired")
 
 

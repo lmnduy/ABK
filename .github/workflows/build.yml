@@ -769,107 +769,47 @@ jobs:
           echo "使用当前仓库补丁目录: $ZZH_PATCHES"
           git clone https://github.com/Numbersf/Action-Build.git --depth=1
 
-      - name: 应用 per-UID sus_path 补丁 (ABK)
+      - name: 应用 ABK SUSFS 扩展补丁 (ABK)
         if: inputs.enable_susfs
         run: |
           set -uo pipefail
 
-          PATCH_FILE="$GITHUB_WORKSPACE/patches/60_add_per_uid_sus_path.patch"
+          PATCH_FILE="$GITHUB_WORKSPACE/patches/abk_susfs_v240.patch"
           SUSFS_DIR="$GITHUB_WORKSPACE/susfs4ksu"
 
           if [ ! -f "$PATCH_FILE" ]; then
-            echo "::error::ABK per-UID sus_path patch not found: $PATCH_FILE"
-            exit 0
+            echo "::error::ABK SUSFS extension patch not found: $PATCH_FILE"
+            exit 1
           fi
           if [ ! -d "$SUSFS_DIR/kernel_patches" ]; then
-            echo "::error::susfs4ksu checkout unavailable; cannot apply the ABK per-UID sus_path patch"
-            exit 0
+            echo "::error::susfs4ksu checkout unavailable; cannot apply the ABK SUSFS extension patch"
+            exit 1
           fi
 
           cd "$SUSFS_DIR"
 
           if grep -q 'SUS_PATH_UID_HLIST' kernel_patches/fs/susfs.c 2>/dev/null; then
-            echo "[ABK] per-UID sus_path patch already applied, skipping"
+            echo "[ABK] SUSFS extension already applied, skipping"
           else
-            echo "[ABK] applying per-UID sus_path patch..."
+            echo "[ABK] applying SUSFS extension patch (per-UID sus_path + hide_from + hidden_uid)..."
             if patch -p1 --forward < "$PATCH_FILE"; then
-              echo "[ABK] per-UID sus_path patch applied"
+              echo "[ABK] SUSFS extension patch applied"
             else
-              echo "::error::ABK per-UID sus_path patch FAILED to apply; SUSFS will be built UNPATCHED and the kernel ABI will NOT match the patched ksu_susfs tool"
+              echo "::error::ABK SUSFS extension patch FAILED to apply"
+              exit 1
             fi
           fi
 
           if grep -q 'SUS_PATH_UID_HLIST' kernel_patches/fs/susfs.c 2>/dev/null \
-            && grep -q 'st_susfs_sus_path_hlist' kernel_patches/include/linux/susfs.h 2>/dev/null \
-            && grep -q 'visible_uid' ksu_susfs/jni/features/sus_path.c 2>/dev/null; then
-            echo "[ABK] per-UID sus_path patch verified (SUS_PATH_UID_HLIST / st_susfs_sus_path_hlist / visible_uid)"
+            && grep -q 'SUSFS_NEW_UID_FILTER_ABK' kernel_patches/fs/susfs.c 2>/dev/null \
+            && grep -q 'CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM 0x55557' kernel_patches/include/linux/susfs_def.h 2>/dev/null \
+            && grep -q 'CMD_SUSFS_ADD_HIDDEN_UID 0x55558' kernel_patches/include/linux/susfs_def.h 2>/dev/null \
+            && grep -q 'CMD_SUSFS_SET_SUS_PATH_UID_FILTER 0x55554' kernel_patches/include/linux/susfs_def.h 2>/dev/null \
+            && grep -q 'add_sus_path_hide_from' ksu_susfs/jni/main.c 2>/dev/null \
+            && grep -q 'add_hidden_uid' ksu_susfs/jni/main.c 2>/dev/null; then
+            echo "[ABK] SUSFS extension verified (per-UID sus_path / hide_from 0x55557 / hidden_uid 0x55558 / upstream filter 0x55554)"
           else
-            echo "::error::ABK per-UID sus_path patch verification FAILED; check that the SUSFS branch matches the patch baseline (susfs4ksu gki-android14-6.1 / SUSFS v2.3.0)"
-          fi
-
-      - name: 应用 per-target hide-from-uid sus_path 补丁 (ABK)
-        if: inputs.enable_susfs
-        run: |
-          set -uo pipefail
-
-          SUSFS_DIR="$GITHUB_WORKSPACE/susfs4ksu"
-          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_susfs_hide_from_uid.py"
-
-          if [ ! -f "$PATCHER" ]; then
-            echo "::error::ABK hide-from-uid sus_path patcher not found: $PATCHER"
-            exit 0
-          fi
-          if [ ! -d "$SUSFS_DIR/kernel_patches" ]; then
-            echo "::error::susfs4ksu checkout unavailable; cannot apply the ABK hide-from-uid sus_path patch"
-            exit 0
-          fi
-
-          if ! python3 "$PATCHER" "$SUSFS_DIR"; then
-            echo "::error::ABK hide-from-uid sus_path patcher FAILED; CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM will not be available"
-            exit 0
-          fi
-
-          if grep -q 'SUS_PATH_UID_HIDE_FROM' "$SUSFS_DIR/kernel_patches/fs/susfs.c" 2>/dev/null \
-            && grep -q 'CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM' "$SUSFS_DIR/kernel_patches/include/linux/susfs_def.h" 2>/dev/null \
-            && grep -q 'susfs_add_sus_path_hide_from' "$SUSFS_DIR/kernel_patches/KernelSU/10_enable_susfs_for_ksu.patch" 2>/dev/null \
-            && grep -q 'add_sus_path_hide_from' "$SUSFS_DIR/ksu_susfs/jni/main.c" 2>/dev/null; then
-            echo "[ABK] hide-from-uid sus_path patch verified (SUS_PATH_UID_HIDE_FROM / CMD_SUSFS_ADD_SUS_PATH_HIDE_FROM / add_sus_path_hide_from)"
-          else
-            echo "::error::ABK hide-from-uid sus_path patch verification FAILED"
-          fi
-
-
-      - name: 应用 hidden-uid 内核存储与 CLI 补丁 (ABK)
-        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU')
-        run: |
-          set -uo pipefail
-
-          SUSFS_DIR="$GITHUB_WORKSPACE/susfs4ksu"
-          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_susfs_hidden_uid.py"
-
-          if [ ! -f "$PATCHER" ]; then
-            echo "::error::ABK hidden-uid patcher not found: $PATCHER"
-            exit 1
-          fi
-          if [ ! -d "$SUSFS_DIR/kernel_patches" ]; then
-            echo "::error::susfs4ksu checkout unavailable; cannot apply the ABK hidden-uid patch"
-            exit 1
-          fi
-
-          if ! python3 "$PATCHER" "$SUSFS_DIR"; then
-            echo "::error::ABK hidden-uid patcher FAILED; add_hidden_uid / CMD_SUSFS_ADD_HIDDEN_UID will be unavailable"
-            exit 1
-          fi
-
-          if grep -q 'CMD_SUSFS_ADD_HIDDEN_UID' "$SUSFS_DIR/kernel_patches/include/linux/susfs_def.h" \
-            && grep -q 'susfs_uid_is_hidden' "$SUSFS_DIR/kernel_patches/include/linux/susfs.h" \
-            && grep -q 'SUSFS_HIDDEN_UID_ABK' "$SUSFS_DIR/kernel_patches/fs/susfs.c" \
-            && grep -q 'susfs_add_hidden_uid' "$SUSFS_DIR/kernel_patches/fs/susfs.c" \
-            && grep -q 'add_hidden_uid' "$SUSFS_DIR/ksu_susfs/jni/features/sus_path.c" \
-            && grep -q 'add_hidden_uid' "$SUSFS_DIR/ksu_susfs/jni/main.c"; then
-            echo "[ABK] hidden-uid patch verified (CMD_SUSFS_ADD_HIDDEN_UID 0x55555 / susfs_uid_is_hidden / add_hidden_uid)"
-          else
-            echo "::error::ABK hidden-uid patch verification FAILED"
+            echo "::error::ABK SUSFS extension verification FAILED; check that the SUSFS branch matches v2.4.0"
             exit 1
           fi
 
@@ -1546,11 +1486,12 @@ jobs:
               fi
               ;;
             "BakaSU")
-              echo "添加 BakaSU..."
-              curl -LSs "https://raw.githubusercontent.com/Baka-SU/BakaSU/main/kernel/setup.sh" | bash -s "$BRANCH"
-              f="KernelSU/kernel/tools/susfs_compat.mk"; [ -f "$f" ] && sed -i "/Please wait susfs update/d" "$f" && echo "ABK: removed BakaSU SUSFS gate" || true
-              f="KernelSU/kernel/feature/selinux_hide.c"; if [ -f "$f" ] && ! grep -q "struct selinux_state fake_state;" "$f"; then sed -i "/bool ksu_selinux_hide_running __read_mostly = false;/a struct selinux_state fake_state;" "$f"; echo "ABK: defined fake_state in $f"; fi
-              f="KernelSU/kernel/selinux/rules.c"; if [ -f "$f" ] && ! grep -q "fake_state.initialized" "$f"; then sed -i "/backup sepolicy success!/a extern struct selinux_state fake_state; fake_state.initialized = true; fake_state.policy = backup_sepolicy;" "$f"; echo "ABK: init fake_state in $f"; fi
+              echo "添加 BakaSU (lmnduy/BakaSU)..."
+              setup_script="$(mktemp)"
+              curl -fLSs "https://raw.githubusercontent.com/lmnduy/BakaSU/main/kernel/setup.sh" -o "$setup_script"
+              sed -i 's#https://github.com/Baka-SU/BakaSU#https://github.com/lmnduy/BakaSU#g' "$setup_script"
+              bash "$setup_script" "$BRANCH"
+              rm -f "$setup_script"
               ;;
           esac
 
@@ -1972,7 +1913,7 @@ jobs:
           inc = text.find('#include <linux/susfs_def.h>')
           if inc != -1 and '#define ' + CMD_MACRO not in text:
               guard = ('#ifndef ' + CMD_MACRO + chr(10)
-                       + '#define ' + CMD_MACRO + ' 0x55554' + chr(10)
+                       + '#define ' + CMD_MACRO + ' 0x55557' + chr(10)
                        + '#endif' + chr(10))
               text = text[:inc] + guard + text[inc:]
 
@@ -6545,37 +6486,6 @@ jobs:
             exit 1
           fi
 
-      - name: 应用 sus_path app-uid 门控放宽补丁 (ABK)
-        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU')
-        working-directory: ${{ env.KERNEL_ROOT }}
-        run: |
-          set -uo pipefail
-
-          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_susfs_app_uid_gate.py"
-
-          if [ ! -f "$PATCHER" ]; then
-            echo "::error::ABK sus_path app-uid gate patcher not found: $PATCHER"
-            exit 1
-          fi
-          if [ ! -f "$KERNEL_ROOT/common/fs/susfs.c" ]; then
-            echo "::error::kernel tree incomplete for the ABK sus_path app-uid gate: $KERNEL_ROOT/common/fs/susfs.c"
-            exit 1
-          fi
-
-          if ! python3 "$PATCHER" "$KERNEL_ROOT"; then
-            echo "::error::ABK sus_path app-uid gate patcher FAILED; sus_path hiding would stay limited to umounted processes"
-            exit 1
-          fi
-
-          if grep -q 'SUS_PATH_APP_UID_GATE_ABK' "$KERNEL_ROOT/common/fs/susfs.c" \
-            && grep -q 'susfs_is_current_app_proc_target' "$KERNEL_ROOT/common/fs/susfs.c" \
-            && ! grep -q 'if (!susfs_is_current_proc_umounted_app())' "$KERNEL_ROOT/common/fs/susfs.c"; then
-            echo "[ABK] sus_path app-uid gate verified (fs/susfs.c: susfs_is_current_app_proc_target, umounted-only sus_path gates gone)"
-          else
-            echo "::error::ABK sus_path app-uid gate verification FAILED"
-            exit 1
-          fi
-
       - name: 应用 mountinfo 重定向 app-uid 门控补丁 (ABK)
         if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU')
         working-directory: ${{ env.KERNEL_ROOT }}
@@ -6743,7 +6653,7 @@ jobs:
             && grep -q 'add_hidden_uid_from' "$SUSFS_DIR/ksu_susfs/jni/main.c" \
             && grep -q 'susfs_uid_is_hidden_from' "$KERNEL_ROOT/common/kernel/sys.c" \
             && grep -q 'CMD_SUSFS_ADD_HIDDEN_UID_FROM' "$DISPATCH"; then
-            echo "[ABK] per-target hidden uid verified (0x55556, per-(uid,target) table, caller-aware hook, dispatch case)"
+            echo "[ABK] per-target hidden uid verified (0x55559, per-(uid,target) table, caller-aware hook, dispatch case)"
           else
             echo "::error::ABK per-target hidden uid verification FAILED"
             exit 1

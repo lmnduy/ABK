@@ -62,11 +62,9 @@ REL_SRC = os.path.join("fs", "susfs.c")
 REL_READDIR = os.path.join("fs", "readdir.c")
 
 HDR_ANCHOR = "void susfs_add_sus_path_loop(void __user **user_info);\n"
-SRC_ANCHOR = "bool susfs_is_inode_sus_path("
-SRC_GUARD_ANCHOR = "#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)\n"
+SRC_ANCHOR = "bool susfs_is_uid_allowed_for_sus_path(uid_t uid);\n"
 
-READDIR_INCLUDE_ANCHOR = ("#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
-                          "#include <linux/susfs_def.h>\n")
+READDIR_INCLUDE_ANCHOR = "#include <linux/susfs_def.h>\n"
 READDIR_SUSFS_INCLUDE = "#include <linux/susfs.h> /* ABK " + MARKER + " */"
 READDIR_ILOOKUP = ("\tinode = ilookup(buf->sb, ino);\n"
                     "\tif (!inode) {\n"
@@ -89,8 +87,10 @@ PREDICATE = (
     "\tuid_t uid;\n"
     "\tbool denied = false, allowed = false, other = false;\n"
     "\n"
-    "\t/* cheapest check first: only umounted app processes are affected */\n"
-    "\tif (!susfs_is_current_proc_umounted_app())\n"
+    "\t/* ABK: same gate as susfs_is_inode_sus_path(): app uid outside ksu domain */\n"
+    "\tif (!susfs_is_current_app_proc_target())\n"
+    "\t\treturn false;\n"
+    "\tif (susfs_is_uid_allowed_for_sus_path(current_uid().val % 100000))\n"
     "\t\treturn false;\n"
     "\n"
     "\tuid = current_uid().val;\n"
@@ -194,14 +194,12 @@ def patch_src(src):
     if HIDE_FROM_MARKER not in text or "entry->mode" not in text:
         die("the ABK per-UID / hide-from-uid sus_path patches are missing from " + src +
             "; run patch_susfs_hide_from_uid.py before this patcher")
-    hits = [m.start() for m in re.finditer(re.escape(SRC_ANCHOR), text)]
-    if len(hits) != 2:
-        die("anchor '" + SRC_ANCHOR + "' matched " + str(len(hits)) +
-            " times (expected 2: the 6.6+ and the pre-6.6 definition) in " + src)
-    pos = text.rfind(SRC_GUARD_ANCHOR, 0, hits[0])
-    if pos == -1:
-        die("anchor '" + SRC_GUARD_ANCHOR.strip() + "' not found before the sus_path definition in " + src)
-    save(src, text[:pos] + PREDICATE + text[pos:])
+    hits = text.count(SRC_ANCHOR)
+    if hits != 1:
+        die("anchor '" + SRC_ANCHOR.strip() + "' matched " + str(hits) +
+            " times (expected 1: upstream sus_path uid filter prototype) in " + src)
+    pos = text.index(SRC_ANCHOR) + len(SRC_ANCHOR)
+    save(src, text[:pos] + "\n" + PREDICATE + text[pos:])
     return "patch"
 
 

@@ -204,14 +204,16 @@ GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 # 把下面三行 STABLE 改回 v3.2.5=b0bc817b… 系列，并将 config/config 的 custom 改回 true。
 OFFICIAL_STABLE_REF="08a3b087e49227c8a6731c5f1114998b5e25255b"  # tiann/KernelSU main HEAD (2026-09-30)
 SUKISU_STABLE_REF="cf87e3f4ddd3f6e5464d85acf56aaa6950e70841"    # SukiSU-Ultra main HEAD (2026-09-30)
-BAKASU_STABLE_REF="9dbce02e511ea6b6305a238b84e456f6a92e1d0b"  # Baka-SU/BakaSU main HEAD (2026-10-05)
+# 2026-12-15: BakaSU 源码/管理器 APK 改用自有镜像 lmnduy/BakaSU（fork 自 Baka-SU/BakaSU），
+# 以便固定并自建管理器签名；SUSFS 同步升级到 v2.4.0 (fda3dab)。
+BAKASU_STABLE_REF="59c9a8f49eee888eb3a68aafebde33013ad16cdb"  # lmnduy/BakaSU main HEAD (2026-12-15)
 
 # Dev = 开发层，同为静态钉版；当前与 Stable 同步钉到最新 commit（"都最新"）。
 # Baka-SU/BakaSU 没有 dev 分支（只有 main 与若干 feature 分支），故 BAKASU_DEV_REF 与
 # BAKASU_STABLE_REF 指向同一个 main HEAD；其他变体若有 dev 分支仍可各自独立钉版。
 OFFICIAL_DEV_REF="08a3b087e49227c8a6731c5f1114998b5e25255b"
 SUKISU_DEV_REF="cf87e3f4ddd3f6e5464d85acf56aaa6950e70841"
-BAKASU_DEV_REF="9dbce02e511ea6b6305a238b84e456f6a92e1d0b"
+BAKASU_DEV_REF="59c9a8f49eee888eb3a68aafebde33013ad16cdb"
 
 # Latest = 最新层，动态追踪各上游 main 的最新（有成功 build-manager/Release run 的）commit。
 # 解析逻辑见 resolve_tracking / ksu_resolve_branch_sha。
@@ -258,7 +260,7 @@ ksu_variant_repo() {
     Official) printf '%s\n' "tiann/KernelSU" ;;
     # GKI builds use main; builtin is for OnePlus only (oneplus-build.yml, not resolve-ksu-ref).
     SukiSU) printf '%s\n' "$SUKISU_REPO" ;;
-    BakaSU) printf '%s\n' "Baka-SU/BakaSU" ;;
+    BakaSU) printf '%s\n' "lmnduy/BakaSU" ;;
     *) return 1 ;;
   esac
 }
@@ -302,13 +304,13 @@ if [ "$KSU_BRANCH" = "Custom(自定义)" ]; then
     case "$KSU_VARIANT" in
       Official) OFFICIAL_CUSTOM_REF="$(get_success_action_sha "tiann/KernelSU" "$branch" "$nabe")" ;;
       SukiSU) SUKISU_CUSTOM_REF="$(get_success_action_sha "$SUKISU_REPO" "$branch" "$nabe")" ;;
-      BakaSU) BAKASU_CUSTOM_REF="$(get_success_action_sha "Baka-SU/BakaSU" "$branch" "$nabe")" ;;
+      BakaSU) BAKASU_CUSTOM_REF="$(get_success_action_sha "lmnduy/BakaSU" "$branch" "$nabe")" ;;
     esac
   else
     case "$KSU_VARIANT" in
       Official) check_ref "tiann/KernelSU" "$CUSTOM_REF" ;;
       SukiSU) check_ref "$SUKISU_REPO" "$CUSTOM_REF" ;;
-      BakaSU) check_ref "Baka-SU/BakaSU" "$CUSTOM_REF" ;;
+      BakaSU) check_ref "lmnduy/BakaSU" "$CUSTOM_REF" ;;
     esac
     OFFICIAL_CUSTOM_REF="$CUSTOM_REF"
     SUKISU_CUSTOM_REF="$CUSTOM_REF"
@@ -355,7 +357,7 @@ case "$KSU_VARIANT" in
     ;;
   BakaSU)
     BRANCH="${BAKASU_REF}"
-    RESOLVED_KSU_REPO="${RESOLVED_KSU_REPO:-Baka-SU/BakaSU}"
+    RESOLVED_KSU_REPO="${RESOLVED_KSU_REPO:-lmnduy/BakaSU}"
     ;;
   *)
     echo "::error::Unknown KSU variant: ${KSU_VARIANT}" >&2
