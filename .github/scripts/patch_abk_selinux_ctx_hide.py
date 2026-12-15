@@ -24,13 +24,32 @@ Background (Duck Detector 2026.12.14, SELinux "Enforcing with audit rewrite"):
     spoofable ksu target SID is generated.  Callers with CAP_MAC_ADMIN keep the
     native force-parse path.
 
-Touched file: security/selinux/hooks.c.  Re-running is a no-op; missing anchors
-abort with exit code 2.
+Touched files:
+    security/selinux/hooks.c
+        selinux_inode_setxattr(): app-facing EINVAL check (as above).
+    KernelSU kernel/feature/selinux_hide/selinux_hide_auto.c (when present)
+        ksu_handle_selinux_inode_setxattr(): allow KSU-allowlisted root apps
+        through to call_orig so they keep the full native view.
+    Re-running is a no-op; missing anchors abort with exit code 2.
 """
 import os
 import sys
 
 MARKER = "ABK_APP_SELINUX_CTX_HIDE"
+KSU_MARKER = "ABK_SELINUX_ALLOWLIST_EXEMPT"
+KSU_HOOK_ANCHOR = (
+    "    if (likely(ksu_get_uid_t(current_uid()) < 10000) || strcmp(name, XATTR_NAME_SELINUX))\n"
+    "        goto call_orig;\n"
+)
+KSU_HOOK_ADD = (
+    "    /* ABK " + KSU_MARKER + ": KSU-allowlisted root apps keep the native SELinux view. */\n"
+    "    {\n"
+    "        extern bool __ksu_is_allow_uid_for_current(uid_t uid);\n"
+    "        if (ksu_get_uid_t(current_uid()) >= 10000 &&\n"
+    "            __ksu_is_allow_uid_for_current(ksu_get_uid_t(current_uid())))\n"
+    "            goto call_orig;\n"
+    "    }\n"
+)
 
 HELPER_ANCHOR = "static int selinux_inode_setxattr(struct user_namespace *mnt_userns,\n"
 
@@ -115,6 +134,35 @@ def locate(root):
     die("security/selinux/hooks.c not found below " + root)
 
 
+def patch_ksu_hook(root):
+    """KSU's own inode_setxattr LSM hook must also exempt KSU-allowlisted apps."""
+    candidates = []
+    for base in (root, os.path.join(root, "common")):
+        for dirpath, _dirnames, filenames in os.walk(base):
+            if "selinux_hide_auto.c" in filenames:
+                candidates.append(os.path.join(dirpath, "selinux_hide_auto.c"))
+        if candidates:
+            break
+    if not candidates:
+        print("[skip] no KernelSU selinux_hide_auto.c below " + root)
+        return
+    path = candidates[0]
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    if KSU_MARKER in text:
+        print("[skip] " + path + " (allowlist exemption already present)")
+        return
+    if text.count(KSU_HOOK_ANCHOR) != 1:
+        die("KSU inode_setxattr hook anchor matched %d times in %s"
+            % (text.count(KSU_HOOK_ANCHOR), path))
+    text = text.replace(KSU_HOOK_ANCHOR, KSU_HOOK_ADD + KSU_HOOK_ANCHOR, 1)
+    if text.count(KSU_MARKER) != 1:
+        die("verification failed: KSU allowlist exemption missing from " + path)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    print("[patch] " + path + " (KSU-allowlisted apps keep the native SELinux view)")
+
+
 def main():
     if len(sys.argv) != 2:
         sys.stderr.write("usage: patch_abk_selinux_ctx_hide.py <kernel_root>\n")
@@ -123,31 +171,33 @@ def main():
     with open(path, "r", encoding="utf-8", newline="") as fh:
         text = fh.read()
 
-    if MARKER in text:
+    if MARKER not in text:
+        call_anchor = CALL_ANCHOR_6_1 if text.count(CALL_ANCHOR_6_1) >= 1 else CALL_ANCHOR_LEGACY
+        n_calls = text.count(call_anchor)
+        if n_calls < 1:
+            die("inode_owner_or_capable gate matched 0 times in %s" % path)
+        if text.count(HELPER_ANCHOR) < 1:
+            die("selinux_inode_setxattr definition not found in %s" % path)
+        if text.count(INCLUDE_ANCHOR) != 1:
+            die("'#include <linux/string.h>' matched %d times (expected 1) in %s"
+                % (text.count(INCLUDE_ANCHOR), path))
+
+        text = text.replace(INCLUDE_ANCHOR, INCLUDE_ADD, 1)
+        # Insert the helper before the FIRST selinux_inode_setxattr definition; when
+        # SUSFS 2.4.0+ is present the same signature also exists for its private copy.
+        text = text.replace(HELPER_ANCHOR, HELPER + HELPER_ANCHOR, 1)
+        text = text.replace(call_anchor, call_anchor + CALL_ADD)
+
+        if text.count("abk_is_hidden_app_selinux_ctx") < 2:
+            die("verification failed: helper or call site missing")
+
+        with open(path, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        print("[patch] " + path + " (root-framework SELinux contexts are EINVAL for app relabels: %d site(s))" % n_calls)
+    else:
         print("[skip] " + path + " (already patched)")
-        return 0
 
-    call_anchor = CALL_ANCHOR_6_1 if text.count(CALL_ANCHOR_6_1) == 1 else CALL_ANCHOR_LEGACY
-    if text.count(call_anchor) != 1:
-        die("inode_owner_or_capable gate matched %d times (expected 1) in %s"
-            % (text.count(call_anchor), path))
-    if text.count(HELPER_ANCHOR) != 1:
-        die("selinux_inode_setxattr definition matched %d times (expected 1) in %s"
-            % (text.count(HELPER_ANCHOR), path))
-    if text.count(INCLUDE_ANCHOR) != 1:
-        die("'#include <linux/string.h>' matched %d times (expected 1) in %s"
-            % (text.count(INCLUDE_ANCHOR), path))
-
-    text = text.replace(INCLUDE_ANCHOR, INCLUDE_ADD, 1)
-    text = text.replace(HELPER_ANCHOR, HELPER + HELPER_ANCHOR, 1)
-    text = text.replace(call_anchor, call_anchor + CALL_ADD, 1)
-
-    if text.count("abk_is_hidden_app_selinux_ctx") != 2:
-        die("verification failed: helper or call site missing")
-
-    with open(path, "w", encoding="utf-8", newline="") as fh:
-        fh.write(text)
-    print("[patch] " + path + " (root-framework SELinux contexts are EINVAL for app relabels)")
+    patch_ksu_hook(sys.argv[1])
     return 0
 
 

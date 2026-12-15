@@ -309,7 +309,7 @@ def patch_readdir(path):
     if MARKER in text:
         return "skip"
 
-    field_anchor = "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tstruct super_block *sb;\n#endif\n"
+    field_anchor = "#ifdef CONFIG_KSU_SUSFS_SUS_PATH\n\tstruct super_block *sb;\n#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n"
     n_fields = text.count(field_anchor)
     if n_fields < 1:
         die("readdir callback sb field anchor not found in " + path)
@@ -319,7 +319,7 @@ def patch_readdir(path):
         "\tstruct super_block *sb;\n"
         "\tu64 dir_ino; /* ABK " + MARKER + " */\n"
         "\tu64 dir_dev; /* ABK " + MARKER + " */\n"
-        "#endif\n",
+        "#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH\n",
     )
 
     sb_anchor = "\tbuf.sb = f.file->f_inode->i_sb;\n"
@@ -335,8 +335,13 @@ def patch_readdir(path):
 
     # readdir.c does not include susfs.h: declare the helper locally (the predicate
     # extern is emitted once per file by the SUSFS patch, but tolerate more).
-    incl = "extern bool susfs_is_inode_sus_path(struct inode *inode);\n"
-    if text.count(incl) < 1:
+    incl = None
+    for candidate in ("extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);\n",
+                      "extern bool susfs_is_inode_sus_path(struct inode *inode);\n"):
+        if text.count(candidate) >= 1:
+            incl = candidate
+            break
+    if incl is None:
         die("readdir predicate extern anchor not found")
     text = text.replace(
         incl,
@@ -394,7 +399,10 @@ def patch_mntns(path):
     return "patch (%d show functions)" % n
 
 
-NAMEI_EXTERN = "extern bool susfs_is_inode_sus_path(struct inode *inode);\n"
+NAMEI_EXTERN_CANDIDATES = (
+    "extern __attribute__((hot)) bool susfs_is_inode_sus_path(struct inode *inode);\n",
+    "extern bool susfs_is_inode_sus_path(struct inode *inode);\n",
+)
 NAMEI_ANCHOR = "\t\tif (dentry->d_inode && susfs_is_inode_sus_path(dentry->d_inode)) {\n"
 NAMEI_ADD = (
     "\t\t/* ABK " + MARKER + ": nothing below a masked directory exists */\n"
@@ -417,11 +425,16 @@ def patch_namei(path):
     text = load(path)
     if MARKER in text:
         return "skip"
-    if text.count(NAMEI_EXTERN) < 1:
+    namei_extern = None
+    for candidate in NAMEI_EXTERN_CANDIDATES:
+        if text.count(candidate) >= 1:
+            namei_extern = candidate
+            break
+    if namei_extern is None:
         die("namei predicate extern anchor not found")
     text = text.replace(
-        NAMEI_EXTERN,
-        NAMEI_EXTERN
+        namei_extern,
+        namei_extern
         + "extern bool susfs_is_dir_masked(u64 ino, u64 dev); /* ABK " + MARKER + " */\n",
         1,
     )

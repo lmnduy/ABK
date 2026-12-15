@@ -70,15 +70,16 @@ HDR_ADD = (
 
 # --- fs/susfs.c ------------------------------------------------------------
 SRC_TAIL = (
+    "\t/* hide from app uids that do not own the path */\n"
     "\tif (is_i_uid_not_allowed(sus_i_uid)) {\n"
     "\t\tSUSFS_LOGI(\"hiding path with ino '%lu'\\n\", inode->i_ino);\n"
     "\t\treturn true;\n"
     "\t}\n"
+    "\n"
     "\treturn false;\n"
     "}\n"
-    "\n"
 )
-SRC_ANCHOR = SRC_TAIL + "int susfs_get_data_path(struct path *path) {"
+SRC_ANCHOR = SRC_TAIL
 
 SRC_HELPER = (
     "/* ABK " + MARKER + ": a target this app-uid caller is not allowed to\n"
@@ -288,8 +289,7 @@ def patch_src(path):
     if "SUS_PATH_UID_HLIST" not in text:
         die("the ABK per-UID sus_path table is missing from " + path +
             "; run patch_susfs_hide_from_uid.py before this patcher")
-    save(path, sub_one(text, SRC_ANCHOR,
-                       SRC_TAIL + SRC_HELPER + "int susfs_get_data_path(struct path *path) {",
+    save(path, sub_one(text, SRC_ANCHOR, SRC_TAIL + SRC_HELPER,
                        path, "susfs_is_inode_sus_path tail"))
     return "patch"
 
