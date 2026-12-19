@@ -177,3 +177,18 @@ BakaSU 的 `ksu_handle_selinux_inode_setxattr()` LSM hook 也加了同一个 all
   官方管理器 `BakaSU-Manager(35309)` 安装后“非官方管理器”提示消失、root 与 AK3 按钮恢复；
   HMA-susfs 同步到 v2.4.0 并重建 `ksu_susfs`（run `49498086855`）后，隐藏应用列表检测恢复通过。
 
+
+### 2026-12-20 — root 管理器应用列表名称/图标异常：非内核问题（ABK 无改动）
+
+- **现象**：BakaSU 管理器的“超级用户”列表仍能显示 root 授权项，但应用名称变成
+  Application 类名、图标变成默认 Android 图标。
+- **定位**：HMA 的 `scope` 中包含 root 管理器包名 `com.resukisu.resukisu`，且该目标
+  配置为白名单模式、没有应用白名单模板。HMA 在 system_server 的
+  `PmsHookTarget34` 包管理钩子会按 scope 过滤 root 管理器的 PackageManager 查询
+  （运行时日志出现 `@shouldFilterApplication: query from com.resukisu.resukisu`），
+  管理器加载 label/icon 失败后回退为类名/默认图标。
+- **处理**：从 HMA scope 移除 root 管理器并重启；ABK 内核未修改。内核的
+  `abk_uid_full_view()` / KSU allowlist 只影响文件系统路径可见性（sus_path、挂载表、
+  `/proc` maps、SELinux），无法绕过 HMA 用户态 PackageManager hook。
+- **记录**：HMA-susfs `CHANGELOG.md` 2026-12-20 与 `docs/TROUBLESHOOTING.md` 已记录
+  同项及模块签名、system_server marker 等排障步骤。
