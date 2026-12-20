@@ -206,6 +206,10 @@ def main():
         sys.stderr.write("no include anchor in " + src_path + "\n")
         sys.exit(2)
     src = src[:first_include] + includes + src[first_include:]
+    proto_pos = src.find("\n", first_include + len(includes)) + 1
+    src = (src[:proto_pos]
+           + "static void abk_iso_pkg_upsert(const char *pkg, uid_t target_uid);\n"
+           + src[proto_pos:])
 
     # Add the helper before the first per-target path predicate uses it.
     src = src.replace(HELPER_ANCHOR, HELPER + "\n" + HELPER_ANCHOR, 1)
