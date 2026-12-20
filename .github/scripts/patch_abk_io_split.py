@@ -12,62 +12,54 @@ lspd handshake/scope query while the child is still in zygote specialization;
 the isolated process skips it.  The counters are per task and monotonic, so the
 normal process shows extra read/write syscall counts.
 
-We keep the real task_io_accounting counters in each task untouched.  The
-otherwise-unused signal_struct::ioac is repurposed as a process-wide baseline:
-when a child changes from a non-app uid to an app uid (the Android zygote
-setresuid step), the current main-thread counters are snapshotted there.
-/proc/<pid>/io for ordinary app readers subtracts that baseline, so their view
-starts at app specialization - the same point as an isolated process.
-Root/system/allowlisted readers skip the subtraction and see the complete
-per-thread counters.
+We keep the real task_io_accounting counters untouched (root, system daemons,
+lspd and KernelSU-allowlisted apps still read the complete values) and record a
+baseline of rchar/wchar/syscr/syscw when a child changes from a non-app uid to
+an app uid (the Android zygote setresuid step).  /proc/<pid>/io subtracts that
+baseline for ordinary app readers, so their view starts at app specialization -
+the same point as an isolated process.
 
-Deliberately no task_struct field is added: GKI vendor modules are built against
-the stock task_struct layout, and shifting fields after task->ioac breaks early
-boot on this device.  signal_struct::ioac is an existing field and was only
-read (never incremented) by stock do_io_accounting().
+Storage / ABI
+-------------
+No task_struct or signal_struct field is added.  The four otherwise-unused
+ANDROID_KABI_RESERVE slots at the end of signal_struct are used as the
+baseline storage (rchar with a high-bit-63 set flag, wchar, syscr, syscw).
+That keeps the signal_struct size and every vendor-module field offset intact;
+struct layout randomization is also unaffected because the existing reserve
+field names are used unchanged.  Earlier attempts that added task_struct fields
+or repurposed signal_struct::ioac were rejected: the former broke GKI vendor
+module ABI (bootloop), the latter collides with stock kernel/exit.c which
+accumulates exited threads into signal_struct::ioac (counters went negative).
 
-Touched: include/linux/task_io_accounting_ops.h,
-         kernel/cred.c, fs/proc/base.c.
+Touched: kernel/cred.c, fs/proc/base.c.
 """
 import os
 import sys
 
 MARKER = "ABK_IO_SPLIT"
+FLAG_WRITE = "(1ULL << 63)"
+FLAG_CLEAR = "(1ULL << 63)"
 
 REL = {
-    "ioops": os.path.join("include", "linux", "task_io_accounting_ops.h"),
     "cred": os.path.join("kernel", "cred.c"),
     "base": os.path.join("fs", "proc", "base.c"),
 }
 
-IOOPS_SUB = (
-    "\n/* ABK " + MARKER + ": ordinary-app view = real counters - pre-specialization baseline. */\n"
-    "static inline void abk_task_io_accounting_sub(struct task_io_accounting *dst,\n"
-    "\t\t\t\t\t      const struct task_io_accounting *src)\n"
-    "{\n"
-    "#ifdef CONFIG_TASK_XACCT\n"
-    "\tdst->rchar -= src->rchar;\n"
-    "\tdst->wchar -= src->wchar;\n"
-    "\tdst->syscr -= src->syscr;\n"
-    "\tdst->syscw -= src->syscw;\n"
-    "\tdst->syscfs -= src->syscfs;\n"
-    "#endif\n"
-    "#ifdef CONFIG_TASK_IO_ACCOUNTING\n"
-    "\tdst->read_bytes -= src->read_bytes;\n"
-    "\tdst->write_bytes -= src->write_bytes;\n"
-    "\tdst->cancelled_write_bytes -= src->cancelled_write_bytes;\n"
-    "#endif\n"
-    "}\n"
-)
-
 CRED_CALL = (
-    "\n#if defined(CONFIG_TASK_XACCT) || defined(CONFIG_TASK_IO_ACCOUNTING)\n"
-    "\t/* ABK " + MARKER + ": signal_struct::ioac is free in stock kernels; use it as\n"
-    "\t * the pre-specialization baseline for ordinary apps.  No task_struct field is\n"
-    "\t * added, so GKI vendor-module ABI stays intact.\n"
+    "\n#if defined(CONFIG_TASK_XACCT) && defined(CONFIG_ANDROID_KABI_RESERVE)\n"
+    "\t/* ABK " + MARKER + ": use signal_struct's unused KABI reserve slots as the\n"
+    "\t * pre-specialization baseline.  This keeps the structure size and offsets\n"
+    "\t * unchanged for GKI vendor modules.  signal_struct::ioac itself is left to\n"
+    "\t * the stock exit.c thread-accounting logic.\n"
     "\t */\n"
-    "\tif (old->euid.val < 10000 && new->euid.val >= 10000 && task->signal)\n"
-    "\t\ttask->signal->ioac = task->ioac;\n"
+    "\tif (old->euid.val < 10000 && new->euid.val >= 10000 && task->signal &&\n"
+    "\t    !(task->signal->android_kabi_reserved1 & " + FLAG_WRITE + ")) {\n"
+    "\t\ttask->signal->android_kabi_reserved1 =\n"
+    "\t\t\t" + FLAG_WRITE + " | task->ioac.rchar;\n"
+    "\t\ttask->signal->android_kabi_reserved2 = task->ioac.wchar;\n"
+    "\t\ttask->signal->android_kabi_reserved3 = task->ioac.syscr;\n"
+    "\t\ttask->signal->android_kabi_reserved4 = task->ioac.syscw;\n"
+    "\t}\n"
     "#endif\n"
 )
 
@@ -113,25 +105,6 @@ def base_of(root):
     die("cannot find kernel common tree under " + root)
 
 
-def patch_ioops(path):
-    text = load(path)
-    if MARKER in text:
-        return "skip"
-    for anchor in (
-        "static inline void task_io_accounting_add(struct task_io_accounting *dst,\n"
-        "\t\t\t\t\t       struct task_io_accounting *src)\n",
-        "static inline void task_io_accounting_add(struct task_io_accounting *dst,\n"
-        "\t\t\t\t\t\tstruct task_io_accounting *src)\n",
-    ):
-        if text.count(anchor) == 1:
-            break
-    else:
-        die("task_io_accounting_ops.h add anchor not found")
-    text = text.replace(anchor, IOOPS_SUB + "\n" + anchor, 1)
-    save(path, text)
-    return "patch"
-
-
 def patch_cred(path):
     text = load(path)
     if MARKER in text:
@@ -172,7 +145,6 @@ def patch_base(path):
     )
     new_head = (
         "\tstruct task_io_accounting acct = task->ioac;\n"
-        "\tstruct task_io_accounting base;\n"
         "\tbool filtered = !abk_io_full_view();\n"
         "\tunsigned long flags;\n"
         "\tint result;\n"
@@ -195,18 +167,30 @@ def patch_base(path):
         "\tif (whole && lock_task_sighand(task, &flags)) {\n"
         "\t\tstruct task_struct *t = task;\n"
         "\n"
+        "\t\ttask_io_accounting_add(&acct, &task->signal->ioac);\n"
         "\t\twhile_each_thread(task, t)\n"
         "\t\t\ttask_io_accounting_add(&acct, &t->ioac);\n"
         "\n"
         "\t\tunlock_task_sighand(task, &flags);\n"
         "\t}\n"
         "\t/* ABK " + MARKER + ": ordinary apps see counters since app-uid entry. */\n"
+        "\t#if defined(CONFIG_TASK_XACCT) && defined(CONFIG_ANDROID_KABI_RESERVE)\n"
         "\tif (filtered && task->signal &&\n"
         "\t    (whole || task == task->group_leader)) {\n"
-        "\t\ttask_io_accounting_init(&base);\n"
-        "\t\ttask_io_accounting_add(&base, &task->signal->ioac);\n"
-        "\t\tabk_task_io_accounting_sub(&acct, &base);\n"
+        "\t\tu64 base_rchar = task->signal->android_kabi_reserved1;\n"
+        "\t\tu64 base_wchar = task->signal->android_kabi_reserved2;\n"
+        "\t\tu64 base_syscr = task->signal->android_kabi_reserved3;\n"
+        "\t\tu64 base_syscw = task->signal->android_kabi_reserved4;\n"
+        "\n"
+        "\t\tif (base_rchar & " + FLAG_WRITE + ") {\n"
+        "\t\t\tbase_rchar &= ~" + FLAG_CLEAR + ";\n"
+        "\t\t\tacct.rchar = (acct.rchar > base_rchar) ? acct.rchar - base_rchar : 0;\n"
+        "\t\t\tacct.wchar = (acct.wchar > base_wchar) ? acct.wchar - base_wchar : 0;\n"
+        "\t\t\tacct.syscr = (acct.syscr > base_syscr) ? acct.syscr - base_syscr : 0;\n"
+        "\t\t\tacct.syscw = (acct.syscw > base_syscw) ? acct.syscw - base_syscw : 0;\n"
+        "\t\t}\n"
         "\t}\n"
+        "\t#endif\n"
     )
     if text.count(old_lock) != 1:
         die("proc/base.c whole aggregation anchor not found")
@@ -220,7 +204,6 @@ def main():
         die("usage: patch_abk_io_split.py <kernel_root>")
     base = base_of(sys.argv[1])
     print("[ABK] kernel tree: " + base)
-    print("[ABK] " + patch_ioops(os.path.join(base, REL["ioops"])) + ": " + REL["ioops"])
     print("[ABK] " + patch_cred(os.path.join(base, REL["cred"])) + ": " + REL["cred"])
     print("[ABK] " + patch_base(os.path.join(base, REL["base"])) + ": " + REL["base"])
     return 0
