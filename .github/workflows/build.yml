@@ -6916,6 +6916,19 @@ jobs:
           grep -q 'ABK_APP_VIS' "$KERNEL_ROOT/common/fs/proc_namespace.c" || { echo "::error::app-visibility patches missing from fs/proc_namespace.c"; exit 1; }
           grep -q 'ABK_APP_VIS' "$KERNEL_ROOT/common/fs/namei.c" || { echo "::error::app-visibility patches missing from fs/namei.c"; exit 1; }
           echo "[ABK] app visibility OK: masked dirs, devpts ownership, /dev foreign mounts"
+      - name: 分流 /proc/io 计数 (ABK)
+        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -uo pipefail
+          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_abk_io_split.py"
+          [ -f "$PATCHER" ] || { echo "::error::ABK IO split patcher not found"; exit 1; }
+          python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::ABK IO split patcher FAILED"; exit 1; }
+          grep -q 'ABK_IO_SPLIT' "$KERNEL_ROOT/common/include/linux/sched.h" || { echo "::error::IO split missing from sched.h"; exit 1; }
+          grep -q 'ABK_IO_SPLIT' "$KERNEL_ROOT/common/kernel/cred.c" || { echo "::error::IO split missing from cred.c"; exit 1; }
+          grep -q 'ABK_IO_SPLIT' "$KERNEL_ROOT/common/kernel/fork.c" || { echo "::error::IO split missing from fork.c"; exit 1; }
+          grep -q 'ABK_IO_SPLIT' "$KERNEL_ROOT/common/fs/proc/base.c" || { echo "::error::IO split missing from proc/base.c"; exit 1; }
+          echo "[ABK] /proc/io split OK: baseline at app uid transition, full view for root/system/allowlist"
       - name: 修复 SUSFS 未使用的 cred 辅助函数 (ABK)
         if: inputs.enable_susfs && inputs.ksu_variant != 'None'
         working-directory: ${{ env.KERNEL_ROOT }}
