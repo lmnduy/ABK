@@ -6859,6 +6859,35 @@ jobs:
             echo "::error::ABK policy file loader verification FAILED"
             exit 1
           fi
+      - name: 内核按目标包映射 isolated UID (ABK)
+        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -uo pipefail
+
+          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_abk_isolated_target.py"
+          if [ ! -f "$PATCHER" ]; then
+            echo "::error::ABK isolated target patcher not found: $PATCHER"
+            exit 1
+          fi
+          if ! python3 "$PATCHER" "$KERNEL_ROOT"; then
+            echo "::error::ABK isolated target patcher FAILED; isolated workers would keep leaking per-target UID/path state"
+            exit 1
+          fi
+
+          SRC="$KERNEL_ROOT/common/fs/susfs.c"
+          SYS="$KERNEL_ROOT/common/kernel/sys.c"
+          HDR="$KERNEL_ROOT/common/include/linux/susfs.h"
+          if grep -q 'ABK_ISOLATED_TARGET_ABK' "$SRC" \
+            && grep -q 'abk_iso_pkg_upsert' "$SRC" \
+            && grep -q 'mode == 5' "$SRC" \
+            && grep -q 'susfs_abk_effective_caller_uid' "$SYS" \
+            && grep -q 'susfs_abk_effective_caller_uid' "$HDR"; then
+            echo "[ABK] isolated target mapping verified (mode-5 target package table + effective caller for UID/path hiding)"
+          else
+            echo "::error::ABK isolated target mapping verification FAILED"
+            exit 1
+          fi
       - name: 挂载视角按 target uid 生效 (ABK)
         if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
         working-directory: ${{ env.KERNEL_ROOT }}

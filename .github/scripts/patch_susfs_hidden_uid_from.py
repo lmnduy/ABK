@@ -229,7 +229,7 @@ CLIM_ADD = (
 )
 
 SYS_CALL = GLOBAL_LOOKUP + "((uid_t)who)"
-SYS_CALL_NEW = "(" + LOOKUP + "((uid_t)who, current_uid().val) || " + GLOBAL_LOOKUP + "((uid_t)who))"
+SYS_CALL_NEW = "(" + LOOKUP + "((uid_t)who, susfs_abk_effective_caller_uid(current_uid().val)) || " + GLOBAL_LOOKUP + "((uid_t)who))"
 
 DISPATCH_INCLUDE = "#include <linux/susfs_def.h>\n"
 DISPATCH_PROTO = (
