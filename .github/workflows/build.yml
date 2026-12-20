@@ -6925,8 +6925,9 @@ jobs:
           [ -f "$PATCHER" ] || { echo "::error::ABK IO split patcher not found"; exit 1; }
           python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::ABK IO split patcher FAILED"; exit 1; }
           grep -q 'ABK_IO_SPLIT' "$KERNEL_ROOT/common/kernel/cred.c" || { echo "::error::IO split missing from cred.c"; exit 1; }
+          grep -q 'ABK_IO_SPLIT' "$KERNEL_ROOT/common/security/security.c" || { echo "::error::IO split missing from security/security.c"; exit 1; }
           grep -q 'ABK_IO_SPLIT' "$KERNEL_ROOT/common/fs/proc/base.c" || { echo "::error::IO split missing from proc/base.c"; exit 1; }
-          echo "[ABK] /proc/io split OK: KABI reserve baseline at app uid transition, full view for root/system/allowlist"
+          echo "[ABK] /proc/io split OK: KABI reserve baseline at app uid and native-lib mmap, full view for root/system/allowlist"
       - name: 修复 SUSFS 未使用的 cred 辅助函数 (ABK)
         if: inputs.enable_susfs && inputs.ksu_variant != 'None'
         working-directory: ${{ env.KERNEL_ROOT }}

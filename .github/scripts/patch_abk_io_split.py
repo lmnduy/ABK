@@ -43,6 +43,7 @@ FLAG_CLEAR = "(1ULL << 63)"
 REL = {
     "cred": os.path.join("kernel", "cred.c"),
     "base": os.path.join("fs", "proc", "base.c"),
+    "security": os.path.join("security", "security.c"),
 }
 
 CRED_CALL = (
@@ -82,6 +83,26 @@ BASE_HELPER = (
     "}\n"
 )
 
+SECURITY_BLOCK = (
+    "\t/* ABK " + MARKER + ": the detector reads /proc/self/io just after loading\n"
+    "\t * its first native library.  Re-snapshot the baseline when an app maps a\n"
+    "\t * file-backed executable segment, so startup traffic before that mapping\n"
+    "\t * (including post-specialization module/framework work) is filtered too.\n"
+    "\t * Only ordinary app readers use the baseline; root/system/lspd and KSU\n"
+    "\t * allowlisted readers still get the complete counters.\n"
+    "\t */\n"
+    "\t#if defined(CONFIG_TASK_XACCT) && defined(CONFIG_ANDROID_KABI_RESERVE)\n"
+    "\tif (file && (prot_adj & PROT_EXEC) && current_uid().val >= 10000 &&\n"
+    "\t    current->signal) {\n"
+    "\t\tcurrent->signal->android_kabi_reserved1 =\n"
+    "\t\t\t" + FLAG_WRITE + " | current->ioac.rchar;\n"
+    "\t\tcurrent->signal->android_kabi_reserved2 = current->ioac.wchar;\n"
+    "\t\tcurrent->signal->android_kabi_reserved3 = current->ioac.syscr;\n"
+    "\t\tcurrent->signal->android_kabi_reserved4 = current->ioac.syscw;\n"
+    "\t}\n"
+    "\t#endif\n"
+)
+
 
 def load(path):
     with open(path, "r", encoding="utf-8") as fh:
@@ -113,6 +134,38 @@ def patch_cred(path):
     if text.count(helper_anchor) != 1:
         die("cred.c commit_creds release anchor not found")
     text = text.replace(helper_anchor, CRED_CALL + "\n" + helper_anchor, 1)
+    save(path, text)
+    return "patch"
+
+
+def patch_security(path):
+    text = load(path)
+    if MARKER in text:
+        return "skip"
+    if "#include <linux/cred.h>\n" not in text:
+        inc_anchor = "#include <linux/capability.h>\n"
+        if text.count(inc_anchor) != 1:
+            die("security.c capability include anchor not found")
+        text = text.replace(
+            inc_anchor,
+            inc_anchor
+            + "#include <linux/cred.h> /* ABK " + MARKER + " */\n"
+            + "#include <linux/sched/signal.h> /* ABK " + MARKER + " */\n",
+            1,
+        )
+    hook_anchor = (
+        "\tint ret;\n"
+        "\n"
+        "\tret = call_int_hook(mmap_file, 0, file, prot, prot_adj, flags);\n"
+    )
+    if text.count(hook_anchor) != 1:
+        die("security.c security_mmap_file anchor not found")
+    text = text.replace(
+        hook_anchor,
+        "\tint ret;\n\n" + SECURITY_BLOCK + "\n"
+        "\tret = call_int_hook(mmap_file, 0, file, prot, prot_adj, flags);\n",
+        1,
+    )
     save(path, text)
     return "patch"
 
@@ -205,6 +258,7 @@ def main():
     base = base_of(sys.argv[1])
     print("[ABK] kernel tree: " + base)
     print("[ABK] " + patch_cred(os.path.join(base, REL["cred"])) + ": " + REL["cred"])
+    print("[ABK] " + patch_security(os.path.join(base, REL["security"])) + ": " + REL["security"])
     print("[ABK] " + patch_base(os.path.join(base, REL["base"])) + ": " + REL["base"])
     return 0
 
