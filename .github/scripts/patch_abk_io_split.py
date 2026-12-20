@@ -40,8 +40,6 @@ MARKER = "ABK_IO_SPLIT"
 FLAG_WRITE = "(1ULL << 63)"
 FLAG_CLEAR = "(1ULL << 63)"
 FLAG_FIRST = "(1ULL << 62)"
-ABK_IO_BASE_RCHAR = 4096
-ABK_IO_BASE_SYSCR = 8
 
 REL = {
     "cred": os.path.join("kernel", "cred.c"),
@@ -84,6 +82,28 @@ BASE_HELPER = (
     "#endif\n"
     "\treturn false;\n"
     "}\n"
+    "\n"
+    "/*\n"
+    " * Per-boot natural-looking first-read base.  It is shared by every ordinary\n"
+    " * app so the normal/isolated comparison still sees identical starting\n"
+    " * values, but it is freshly randomized on each boot instead of exposing the\n"
+    " * fixed 4096/8 fingerprint.\n"
+    " */\n"
+    "static u64 abk_io_base_rchar = 2048;\n"
+    "static u64 abk_io_base_wchar = 0;\n"
+    "static u64 abk_io_base_syscr = 8;\n"
+    "static u64 abk_io_base_syscw = 0;\n"
+    "static int __init abk_io_base_init(void)\n"
+    "{\n"
+    "\tu64 entropy = get_random_u64();\n"
+    "\n"
+    "\tabk_io_base_rchar = 2048 + (entropy & 0x1fff);\n"
+    "\tabk_io_base_wchar = (entropy >> 13) & 0x7ff;\n"
+    "\tabk_io_base_syscr = 8 + ((entropy >> 24) & 0x3f);\n"
+    "\tabk_io_base_syscw = (entropy >> 30) & 0x1f;\n"
+    "\treturn 0;\n"
+    "}\n"
+    "late_initcall(abk_io_base_init);\n"
 )
 
 SECURITY_BLOCK = (
@@ -184,7 +204,9 @@ def patch_base(path):
             die("proc/base.c capability include anchor not found")
         text = text.replace(
             head_anchor,
-            "#include <linux/cred.h> /* ABK " + MARKER + " */\n" + head_anchor,
+            "#include <linux/cred.h> /* ABK " + MARKER + " */\n"
+            + "#include <linux/random.h> /* ABK " + MARKER + " */\n"
+            + head_anchor,
             1,
         )
     helper_anchor = "#ifdef CONFIG_TASK_IO_ACCOUNTING\nstatic int do_io_accounting("
@@ -266,8 +288,10 @@ def patch_base(path):
         "\t\t}\n"
         "\n"
         "\t\tif (self_whole && first_done) {\n"
-        "\t\t\tacct.rchar += " + str(ABK_IO_BASE_RCHAR) + ";\n"
-        "\t\t\tacct.syscr += " + str(ABK_IO_BASE_SYSCR) + ";\n"
+        "\t\t\tacct.rchar += abk_io_base_rchar;\n"
+        "\t\t\tacct.wchar += abk_io_base_wchar;\n"
+        "\t\t\tacct.syscr += abk_io_base_syscr;\n"
+        "\t\t\tacct.syscw += abk_io_base_syscw;\n"
         "\t\t}\n"
         "\t}\n"
         "\t#endif\n"
