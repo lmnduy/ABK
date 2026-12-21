@@ -7042,6 +7042,23 @@ jobs:
           python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::maps jit filter patcher FAILED"; exit 1; }
           echo "[ABK] app-uid readers no longer see jit-cache VMAs"
 
+      - name: 隐藏 ART 内存关键字 (ABK)
+        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -uo pipefail
+          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_abk_pipe_mem_hide.py"
+          [ -f "$PATCHER" ] || { echo "::error::pipe memory hide patcher missing"; exit 1; }
+          python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::pipe memory hide patcher FAILED"; exit 1; }
+          SRC="$KERNEL_ROOT/common/fs/pipe.c"
+          [ -f "$SRC" ] || SRC="$KERNEL_ROOT/fs/pipe.c"
+          if grep -q 'PIPE_MEM_HIDE_ABK' "$SRC"; then
+            echo "[ABK] pipe memory hide verified: ART/libart metadata and LSPosed/Xposed keywords filtered for non-allowlisted app uids"
+          else
+            echo "::error::pipe memory hide verification FAILED"
+            exit 1
+          fi
+
       - name: 编译内核
         uses: nick-fields/retry@v4
         with:
