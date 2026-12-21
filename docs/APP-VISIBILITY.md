@@ -281,32 +281,47 @@ Custom ROM/SystemProperties 的 layout 检查使用 `pread64`，因此会看到�
     （diagnostic-only，不抬 LSPosed verdict）；
   - Duck `2026.12.21 15:34`：Custom ROM warning，`u:object_r:system_prop:s0` 的
     bionic property area 有 1 个洞 `ranges @0x119d0+140`（`modificationScan` 1 signal）。
+  - 首版过滤 `125362d` 刷入后，Duck `2026.12.22 01:43` 的 Memory 卡片变为 DANGER：
+    `Own executable text differs`、`Continuous own executable text modified`、
+    `ELF .text CRC` CRC mismatch、`System executable text unavailable (/libart)`、
+    `maps + smaps: Anomaly`、`Loader visibility: Mismatch`。
 - **根因**：
   - LSPosed 探针通过 `PipeMemoryReader` 的 pipe write→read（`copy_from_user`）读自身
     内存，绕过 `/proc/self/mem`；heap 探针按关键字扫描 ART heap，ART probe 需要
     libart.so rodata 中的 vtable 才能遍历 `ClassLinker::class_loaders_`；
   - Custom ROM 探针用 `pread64()` 解析 `/dev/__properties__/<context>`，删除属性留下的
-    未占用 hole 会被判为 modification；`system_prop` 当前有一个这样的洞。
+    未占用 hole 会被判为 modification；`system_prop` 当前有一个这样的洞；
+  - Memory 回归来自首版过滤范围过大：关键字窗口覆盖了**可执行映射**（Duck 自身 RX
+    ELF 段中包含检测关键字，self-text/build-text 与其 backing ELF 比较后判为被修改），
+    且 libart 的**所有** pipe copy 都被清零（56 字节 ELF program header 读被清掉导致无法
+    识别可执行段，libart 可执行文本 CRC 也被清零）；maps+smaps 与 Loader visibility 又
+    由这些 Own/Continuous text 发现派生。
 - **实现**：
   - `patch_abk_pipe_mem_hide.py`（`fs/pipe.c`）：门控仍为 `uid < 10000`、root、
-    `__ksu_is_allow_uid_for_current()` 完整视图，其余 app 过滤。libart 来源的 copy 清零；
-    其他当前 copy 按 30 字节步进、45 字节窗口扫描。每个关键词独立 `u32 state[k]` +
-    `mask[k][256]` + 精确 `len[k]`，每字节固定 6 次状态更新，命中后长度准确无歧义；
-    命中只清当前窗口（30 字节，必要时延长到关键字结尾，不超过 45 字节），严格裁剪到
-    本次 copy，不碰前次缓冲；`ABK_PIPE_SCAN_TAIL = SCAN_WINDOW - SCAN_STEP = 15`，从
-    源用户缓冲区读取只读前瞻以补完 copy 末尾关键字，失败则等待下一窗兜底；`iovec`
-    多段边界接受稀有漏检（H2）；
+    `__ksu_is_allow_uid_for_current()` 完整视图，其余 app 过滤。libart 只有**非可执行**
+    映射且本次 copy 不超过 `sizeof(unsigned long)`（8 字节）的 vtable 指针读取才清零；
+    libart 可执行文本与 56 字节 program header 等大读取保持原样。**可执行映射完全不参与
+    关键字窗口过滤**；其余非可执行、非 libart 的当前 copy 按 30 字节步进、45 字节窗口
+    扫描。每个关键词独立 `u32 state[k]` + `mask[k][256]` + 精确 `len[k]`，每字节固定 6
+    次状态更新，命中后长度准确无歧义；命中只清当前窗口（30 字节，必要时延长到关键字
+    结尾，不超过 45 字节），严格裁剪到本次 copy，不碰前次缓冲；
+    `ABK_PIPE_SCAN_TAIL = SCAN_WINDOW - SCAN_STEP = 15`，从源用户缓冲区读取只读前瞻以
+    补完 copy 末尾关键字，失败则等待下一窗兜底；`iovec` 多段边界接受稀有漏检（H2）；
   - `patch_abk_prop_area_filter.py`（`fs/read_write.c`）：未授权 app 的
     `read/pread64` 读取 `/dev/__properties__/u:*` 时返回最小合法空 property area
     （`bytes_used=112`，无 hole/条目）；`property_info`、`properties_serial` 和 libc
     的 mmap 属性访问保持真实。
   - 两处都没有检测器包名门控，均为按 UID 的系统级分流。
-- **构建**：分支 `feat/pipe-mem-hide`，最终提交 `125362d`；kernel-custom run
-  `50854398837` 成功（BakaSU / android14 / 6.1.138 / 2025-06 / r11）。
-  产物 `BakaSU_kernel-android14-6.1-138` 中的 AnyKernel3 包为
+- **构建**：分支 `feat/pipe-mem-hide`，最终提交 `63fa80c`；kernel-custom run
+  `50862154262` 成功（BakaSU / android14 / 6.1.138 / 2025-06 / r11）。之前提交
+  `125362d` / run `50854398837` 是触发 `2026.12.22 01:43` Memory 回归的版本。
+  最终产物 `BakaSU_kernel-android14-6.1-138` 中的 AnyKernel3 包为
   `android14-6.1.138-2025-06-AnyKernel3.zip`。
-- **验证**：按用户要求未自动刷入 AK3，等待用户自行刷入后回传 Duck 报告。预期 Custom ROM
-  的 property-area 空洞信号消失；LSPosed 的 ART ClassLoader count 探针因 libart copy
-  被清零而变为 unavailable/coverage-reduced，runtime heap 关键字被窗口清零。若要求
-  LSPosed 卡片显示完整 allClear，需要改检测器或实际 ART classloader 注册，内核不会伪造
-  合法的 classloader count。
+- **验证**：按用户要求未自动刷入 AK3，等待用户自行刷入后回传 Duck 报告。预期 `01:43`
+  报告中的 Memory DANGER 高/中风险项全部消失：self-text/Continuous 由可执行映射跳过
+  关键字过滤恢复，libart CRC 与 ELF program header 由仅清 8 字节非可执行 vtable 读恢复，
+  maps+smaps 与 Loader visibility 回到之前的 Observation/partial coverage；Custom ROM
+  的 property-area 空洞信号已清除；LSPosed warning 消失，ART ClassLoader count 探针因
+  libart vtable 指针读被清零而保持 unavailable/coverage-reduced，runtime heap 关键字
+  被非可执行匿名映射窗口过滤。若要求 LSPosed 卡片显示完整 allClear，需要改检测器或实际
+  ART classloader 注册，内核不会伪造合法的 classloader count。
