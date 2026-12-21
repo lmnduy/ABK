@@ -90,9 +90,11 @@ def build_keyword_automaton():
 
 KEYWORD_MASKS, KEYWORD_START, KEYWORD_FINAL = build_keyword_automaton()
 KEYWORD_TABLE_C = "\n".join(
-    "\t{ " + ", ".join("0x%016xULL" % mask for mask in KEYWORD_MASKS[base:base + 8]) + " },"
+    "\t" + ", ".join("0x%016xULL" % mask for mask in KEYWORD_MASKS[base:base + 8]) + ","
     for base in range(0, 256, 8)
 )
+if KEYWORD_TABLE_C.count("0x") != 256:
+    raise SystemExit("generated keyword mask table is not exactly 256 entries")
 
 HELPER = (
     r'''
