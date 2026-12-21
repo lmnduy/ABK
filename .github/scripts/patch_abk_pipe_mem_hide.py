@@ -21,10 +21,15 @@ Problem (2026-12-21):
 
     For ordinary app writers:
 
-      * pipe copies sourced from a libart.so/libartd.so mapping are zeroed, so an
-        unprivileged ART registry census cannot validate or locate ClassLinker;
-      * for every other user-backed pipe copy, the current copy is scanned in
-        30-byte steps with a 45-byte window (30 data bytes + 15 lookahead bytes).
+      * pipe copies from a non-executable libart.so/libartd.so mapping of at most
+        sizeof(unsigned long) bytes are zeroed, so an unprivileged ART registry
+        census cannot validate the class-loader vtable.  Executable libart text and
+        larger libart reads (ELF program headers, CRC chunks) are left intact;
+      * for non-executable, non-libart user-backed pipe copies, the current copy is
+        scanned in 30-byte steps with a 45-byte window (30 data bytes + 15 lookahead
+        bytes).  Executable mappings are never keyword-filtered: the Memory card
+        compares its own and libc/libart/linker executable text against backing ELF
+        files, and altering it causes false integrity findings;
         Any keyword whose start falls in the first 30 bytes is complete inside that
         window; a start in the last 15 bytes is the next window's first bytes.
         When a window contains a hit, only that window is zeroed (30 bytes, extended
@@ -151,12 +156,15 @@ static const u32 abk_pipe_keyword_end[ABK_PIPE_KEYWORD_COUNT] = {
 #define ABK_PIPE_SCAN_WINDOW 45
 #define ABK_PIPE_SCAN_TAIL (ABK_PIPE_SCAN_WINDOW - ABK_PIPE_SCAN_STEP)
 
-static bool abk_pipe_src_is_libart(const struct iov_iter *from)
+#define ABK_PIPE_SRC_LIBART 0x1U
+#define ABK_PIPE_SRC_EXEC 0x2U
+
+static unsigned int abk_pipe_src_flags(const struct iov_iter *from)
 {
 	unsigned long addr;
 	struct vm_area_struct *vma;
 	const char *name;
-	bool is_libart = false;
+	unsigned int flags = 0;
 
 	if (iter_is_ubuf(from)) {
 		addr = (unsigned long)from->ubuf;
@@ -165,24 +173,28 @@ static bool abk_pipe_src_is_libart(const struct iov_iter *from)
 
 		addr = (unsigned long)iov.iov_base;
 	} else {
-		return false;
+		return 0;
 	}
 
 	if (!addr || !current->mm)
-		return false;
+		return 0;
 
 	mmap_read_lock(current->mm);
 	vma = find_vma(current->mm, addr);
-	if (vma && addr >= vma->vm_start && vma->vm_file) {
-		struct dentry *dentry = vma->vm_file->f_path.dentry;
+	if (vma && addr >= vma->vm_start) {
+		if (vma->vm_flags & VM_EXEC)
+			flags |= ABK_PIPE_SRC_EXEC;
+		if (vma->vm_file) {
+			struct dentry *dentry = vma->vm_file->f_path.dentry;
 
-		name = dentry ? dentry->d_name.name : NULL;
-		if (name && (!strcmp(name, "libart.so") ||
-			     !strcmp(name, "libartd.so")))
-			is_libart = true;
+			name = dentry ? dentry->d_name.name : NULL;
+			if (name && (!strcmp(name, "libart.so") ||
+				     !strcmp(name, "libartd.so")))
+				flags |= ABK_PIPE_SRC_LIBART;
+		}
 	}
 	mmap_read_unlock(current->mm);
-	return is_libart;
+	return flags;
 }
 
 static void abk_pipe_zero_page_range(struct page *page, unsigned int offset,
@@ -281,13 +293,17 @@ static size_t abk_pipe_copy_page_from_iter(struct page *page, unsigned int offse
 	bool hide = abk_pipe_hide_active();
 	bool user = user_backed_iter(from);
 	bool libart = false;
+	bool exec = false;
+	unsigned int src_flags = 0;
 	unsigned long src = 0;
 	size_t copied;
 	size_t tail_len = 0;
 
 	if (hide && user) {
-		libart = abk_pipe_src_is_libart(from);
-		if (!libart)
+		src_flags = abk_pipe_src_flags(from);
+		libart = (src_flags & ABK_PIPE_SRC_LIBART) != 0;
+		exec = (src_flags & ABK_PIPE_SRC_EXEC) != 0;
+		if (!libart && !exec)
 			src = abk_pipe_ubuf_addr(from);
 	}
 
@@ -295,10 +311,22 @@ static size_t abk_pipe_copy_page_from_iter(struct page *page, unsigned int offse
 	if (!hide || !user || !copied)
 		return copied;
 
+	/* libart: only the 8-byte non-executable pointer reads used by the ART
+	 * ClassLoader vtable validation are zeroed.  Executable text and larger
+	 * libart reads (ELF program headers, CRC chunks) must stay intact for the
+	 * Memory card's self/system text and ELF integrity checks.
+	 */
 	if (libart) {
-		abk_pipe_zero_page_range(page, offset, copied);
+		if (!exec && copied <= sizeof(unsigned long))
+			abk_pipe_zero_page_range(page, offset, copied);
 		return copied;
 	}
+
+	/* Never keyword-filter executable mappings: Memory compares its own text
+	 * and libc/libart/linker executable text against the backing ELF files.
+	 */
+	if (exec)
+		return copied;
 
 	if (src) {
 		/* Read-only lookahead from the same user buffer, so a keyword
@@ -374,6 +402,10 @@ def main():
         die("verification failed: expected helper plus two call sites")
     if text.count("abk_pipe_hide_active(") != 2:
         die("verification failed: expected helper definition plus call")
+    if text.count("abk_pipe_src_flags(") != 2:
+        die("verification failed: expected source-flag helper definition plus call")
+    if "ABK_PIPE_SRC_EXEC" not in text or "VM_EXEC" not in text:
+        die("verification failed: executable-mapping classification missing")
     if text.count("abk_pipe_filter_page_range(") != 2:
         die("verification failed: expected filter helper definition plus call")
     if text.count("abk_pipe_keyword_masks") != 2:
@@ -388,9 +420,9 @@ def main():
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
 
-    print("[patch] " + REL_SRC + " (unprivileged pipe reads: ART/libart metadata zeroed; "
-          "30-byte steps with 45-byte window clear only the current window; "
-          "system/root/allowlist keep full view)")
+    print("[patch] " + REL_SRC + " (unprivileged pipe reads: 8-byte non-exec libart "
+          "vtable reads are zeroed; executable mappings untouched; "
+          "30-byte steps with 45-byte window; system/root/allowlist keep full view)")
     return 0
 
 

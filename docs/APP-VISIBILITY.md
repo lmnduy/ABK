@@ -110,10 +110,18 @@ ABK 在 `fs/pipe.c` 中把两个 `copy_page_from_iter()` 调用替换为包装�
 - 门控与其他 ABK 可见性规则一致：`uid < 10000`、root、以及
   `__ksu_is_allow_uid_for_current(uid)` 为真的应用保留完整视图；只有未被 KSU allowlist
   授权的普通 app uid 进入过滤；
-- 若源地址落在 backing file 为 `libart.so` / `libartd.so` 的 VMA 中，本次 copy 的字节
-  全部清零。ART ClassLoader 的 vtable 校验读不到有效数据，无法枚举
-  `ClassLinker::class_loaders_`；
-- 其他用户态 pipe copy 按 **30 字节步进、45 字节窗口（30 字节本体 + 15 字节
+- 若源地址落在 backing file 为 `libart.so` / `libartd.so` 的**非可执行** VMA 中，且本次
+  copy 长度不超过 `sizeof(unsigned long)`（8 字节），清零这次 copy。ART ClassLoader 的
+  vtable 校验依赖这个 8 字节 rodata 指针读，读不到有效数据就无法枚举
+  `ClassLinker::class_loaders_`。**不能把 libart 的所有读取都清零**：libart 的可执行文本
+  被 Memory 卡片的 self-text/CRC 探测读取，ELF program header 是 56 字节读取；全部清零
+  会导致 `Own executable text differs`、`System executable text unavailable`、
+  `ELF .text CRC mismatch` 等 DANGER；
+- **可执行映射不参与关键字窗口过滤**：Memory 卡片用 `PipeMemoryReader` 读取自身及
+  libc/libart/linker 的可执行文本并与 backing ELF 比较；关键字窗口一旦清到这些映射，就会
+  触发 `Own executable text differs`、`Continuous own executable text modified`、
+  `maps + smaps: Anomaly` 和 `Loader visibility: Mismatch`；
+- 其他**非可执行、非 libart** 用户态 pipe copy 按 **30 字节步进、45 字节窗口（30 字节本体 + 15 字节
   lookahead）** 扫描。每个关键词各自维护独立 u32 Shift-And state、独立 256 项字符 mask
   和精确的 `len[k]`；循环内每处理一个字节固定更新 6 个关键词状态（不做内容相关的提前
   退出）。命中时用该关键词自己的 `len[k]` 反推起点，不依赖“单 state + final 掩码 +
