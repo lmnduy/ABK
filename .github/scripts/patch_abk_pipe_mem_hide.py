@@ -23,14 +23,22 @@ Problem (2026-12-21):
 
       * pipe copies sourced from a libart.so/libartd.so mapping are zeroed, so an
         unprivileged ART registry census cannot validate or locate ClassLinker;
-      * for every other user-backed pipe copy, a fixed-work, single-pass Shift-And
-        automaton looks for the LSPosed/Xposed keyword family.  On a hit it zeroes a
-        fixed-size window around the match (longest keyword + fixed padding on both
-        sides) instead of the whole scanned range, so unrelated pipe data survives.
-        There is no per-keyword nested loop and no early exit; scanning still walks the
-        complete range.  A content scan is intentionally kept instead of zeroing every
-        ART-heap pipe write: ordinary apps also carry normal Java byte arrays through
-        pipes, and a region-wide zero would break that traffic.
+      * for every other user-backed pipe copy, the current copy is scanned in
+        30-byte steps with a 45-byte window (30 data bytes + 15 lookahead bytes).
+        Any keyword whose start falls in the first 30 bytes is complete inside that
+        window; a start in the last 15 bytes is the next window's first bytes.
+        When a window contains a hit, only that window is zeroed (30 bytes, extended
+        through the matched keyword end if it lies in the lookahead), and the remaining
+        lookahead bytes are reused by the next window.  This keeps clearing bounded to
+        the current copy, avoids a fixed-size zero block, and covers every start without
+        carrying state across windows.  The longest detector token
+        (handlehookedmethod) is covered by its 12-byte prefix handlehooked so the
+        30+15 window is sufficient.  Only current-copy bytes are ever modified;
+        previous buffered bytes are never touched.
+
+    A content scan is intentionally kept instead of zeroing every ART-heap pipe
+    write: ordinary apps also carry normal Java byte arrays through pipes, and a
+    region-wide zero would break that traffic.
 
     Only the copy is changed; the writer's memory and the underlying mappings are untouched.
     The filter is deliberately not detector-specific: every unprivileged app gets the same
@@ -59,9 +67,16 @@ KEYWORDS = (
     "lspatch",
     "lsplant",
     "lsphooker",
-    "handlehookedmethod",
+    # handlehookedmethod (18 bytes) is covered by this 12-byte prefix; the full
+    # token cannot survive when the prefix window is cleared.  Keeping the longest
+    # match at 12 bytes lets the 30+15 scan window complete every keyword.
+    "handlehooked",
 )
-KEYWORD_OVERLAP = max(len(keyword) for keyword in KEYWORDS)
+KEYWORD_MAX = max(len(keyword) for keyword in KEYWORDS)
+SCAN_STEP = 30
+SCAN_WINDOW = 45
+if KEYWORD_MAX > SCAN_WINDOW - SCAN_STEP:
+    raise SystemExit("keyword family exceeds the 30-byte step with 45-byte window")
 
 
 def build_keyword_automaton():
@@ -70,12 +85,15 @@ def build_keyword_automaton():
     start = 0
     final = 0
     positions = []
+    finals_by_length = {}
     for keyword in KEYWORDS:
         start |= 1 << bit
         for char in keyword:
             positions.append((bit, char))
             bit += 1
-        final |= 1 << (bit - 1)
+        final_bit = bit - 1
+        final |= 1 << final_bit
+        finals_by_length.setdefault(len(keyword), []).append(final_bit)
         bit += 1  # guard bit between words
     bit -= 1  # no trailing guard bit is needed
     if bit > 64:
@@ -85,10 +103,22 @@ def build_keyword_automaton():
     for index, char in positions:
         masks[ord(char)] |= 1 << index
         masks[ord(char.upper())] |= 1 << index
-    return masks, start, final
+    return masks, start, final, finals_by_length
 
 
-KEYWORD_MASKS, KEYWORD_START, KEYWORD_FINAL = build_keyword_automaton()
+KEYWORD_MASKS, KEYWORD_START, KEYWORD_FINAL, FINALS_BY_LENGTH = build_keyword_automaton()
+
+
+def build_hit_len_c(finals_by_length):
+    lines = []
+    for length in sorted(finals_by_length, reverse=True):
+        bits = finals_by_length[length]
+        cond = " | ".join("(1ULL << %d)" % bit for bit in bits)
+        lines.append("\tif (hit & (%s))\n\t\treturn %d;" % (cond, length))
+    return "\n".join(lines)
+
+
+KEYWORD_HIT_LEN_C = build_hit_len_c(FINALS_BY_LENGTH)
 KEYWORD_TABLE_C = "\n".join(
     "\t" + ", ".join("0x%016xULL" % mask for mask in KEYWORD_MASKS[base:base + 8]) + ","
     for base in range(0, 256, 8)
@@ -132,9 +162,16 @@ static const u64 abk_pipe_keyword_masks[256] = {
 static const u64 abk_pipe_keyword_start = 0x%016xULL;
 static const u64 abk_pipe_keyword_final = 0x%016xULL;
 
+static unsigned int abk_pipe_keyword_hit_len(u64 hit)
+{
+''' + KEYWORD_HIT_LEN_C + r'''
+	return 0;
+}
+
 #define ABK_PIPE_KEYWORD_MAX %d
-#define ABK_PIPE_KEYWORD_OVERLAP ABK_PIPE_KEYWORD_MAX
-#define ABK_PIPE_KEYWORD_PAD 16
+#define ABK_PIPE_SCAN_STEP 30
+#define ABK_PIPE_SCAN_WINDOW 45
+#define ABK_PIPE_SCAN_TAIL (ABK_PIPE_KEYWORD_MAX - 1)
 
 static bool abk_pipe_src_is_libart(const struct iov_iter *from)
 {
@@ -182,40 +219,77 @@ static void abk_pipe_zero_page_range(struct page *page, unsigned int offset,
 	kunmap_local(data);
 }
 
-static void abk_pipe_filter_page_range(struct page *page, unsigned int offset,
-				       size_t len)
+static unsigned long abk_pipe_ubuf_addr(const struct iov_iter *from)
+{
+	if (iter_is_ubuf(from))
+		return (unsigned long)from->ubuf;
+	return 0;
+}
+
+static void abk_pipe_filter_page_range(struct page *page, unsigned int page_offset,
+				       size_t copy_len, const unsigned char *tail,
+				       size_t tail_len)
 {
 	unsigned char *data;
-	u64 state = 0;
-	size_t i;
+	size_t window_start;
 
-	if (!len)
+	if (!copy_len)
 		return;
 	data = kmap_local_page(page);
-	for (i = 0; i < len; i++) {
-		u64 mask = abk_pipe_keyword_masks[data[offset + i]];
+	/* 30-byte steps over a 45-byte window.  With the keyword family capped at
+	 * 12 bytes, every match starting in the first 30 bytes ends inside this
+	 * window; a start in the trailing 15 bytes is handled by the next window.
+	 * Thus per-window state can be reset without missing a boundary match.
+	 */
+	for (window_start = 0; window_start < copy_len;
+	     window_start += ABK_PIPE_SCAN_STEP) {
+		u64 state = 0;
+		size_t max_end = 0;
+		size_t scan_end = window_start + ABK_PIPE_SCAN_WINDOW;
+		size_t data_end = copy_len + tail_len;
+		size_t i;
 
-		state = ((state << 1) & mask) |
-			(abk_pipe_keyword_start & mask);
-		if (state & abk_pipe_keyword_final) {
-			/* Clear a fixed-size window around the match instead of
-			 * the whole scanned range.  The start is conservatively
-			 * based on the longest keyword (18 bytes), so the window
-			 * is always 18 + 2*PAD = 50 bytes before page clamping.
-			 * Reset the automaton because bytes ahead were changed.
+		if (scan_end > data_end)
+			scan_end = data_end;
+		for (i = window_start; i < scan_end; i++) {
+			unsigned char byte;
+			u64 mask;
+
+			if (i < copy_len)
+				byte = data[page_offset + i];
+			else
+				byte = tail[i - copy_len];
+			mask = abk_pipe_keyword_masks[byte];
+			state = ((state << 1) & mask) |
+				(abk_pipe_keyword_start & mask);
+			if (state & abk_pipe_keyword_final) {
+				unsigned int len = abk_pipe_keyword_hit_len(
+					state & abk_pipe_keyword_final);
+				size_t start;
+
+				if (!len || i + 1 < len)
+					continue;
+				start = i + 1 - len;
+				if (start >= window_start &&
+				    start < window_start + ABK_PIPE_SCAN_STEP &&
+				    start < copy_len && i + 1 > max_end)
+					max_end = i + 1;
+			}
+		}
+		if (max_end) {
+			/* Zero only this checked window (extended through a keyword
+			 * ending in lookahead).  Never touch bytes before the current
+			 * copy; the remaining lookahead is reused by the next window.
 			 */
-			long start = (long)offset + (long)i -
-				ABK_PIPE_KEYWORD_MAX - ABK_PIPE_KEYWORD_PAD + 1;
-			long end = (long)offset + (long)i +
-				ABK_PIPE_KEYWORD_PAD + 1;
+			size_t clear_end = window_start + ABK_PIPE_SCAN_STEP;
 
-			if (start < 0)
-				start = 0;
-			if (end > PAGE_SIZE)
-				end = PAGE_SIZE;
-			if (end > start)
-				memset(data + start, 0, (size_t)(end - start));
-			state = 0;
+			if (max_end > clear_end)
+				clear_end = max_end;
+			if (clear_end > copy_len)
+				clear_end = copy_len;
+			if (clear_end > window_start)
+				memset(data + page_offset + window_start, 0,
+				       clear_end - window_start);
 		}
 	}
 	kunmap_local(data);
@@ -224,14 +298,19 @@ static void abk_pipe_filter_page_range(struct page *page, unsigned int offset,
 static size_t abk_pipe_copy_page_from_iter(struct page *page, unsigned int offset,
 					   size_t bytes, struct iov_iter *from)
 {
+	unsigned char tail[ABK_PIPE_SCAN_TAIL];
 	bool hide = abk_pipe_hide_active();
 	bool user = user_backed_iter(from);
 	bool libart = false;
+	unsigned long src = 0;
 	size_t copied;
-	unsigned int start;
+	size_t tail_len = 0;
 
-	if (hide && user)
+	if (hide && user) {
 		libart = abk_pipe_src_is_libart(from);
+		if (!libart)
+			src = abk_pipe_ubuf_addr(from);
+	}
 
 	copied = copy_page_from_iter(page, offset, bytes, from);
 	if (!hide || !user || !copied)
@@ -242,21 +321,21 @@ static size_t abk_pipe_copy_page_from_iter(struct page *page, unsigned int offse
 		return copied;
 	}
 
-	/* Include a short tail of already-buffered bytes for merges so a keyword split
-	 * between the previous small write and this write is still broken.  A hit
-	 * zeroes a fixed window around the match, not the whole copy; the original
-	 * keyword bytes are never returned and unrelated page data is preserved.
-	 */
-	start = offset;
-	if (start > ABK_PIPE_KEYWORD_OVERLAP)
-		start -= ABK_PIPE_KEYWORD_OVERLAP;
-	else
-		start = 0;
-	abk_pipe_filter_page_range(page, start, offset + copied - start);
+	if (src) {
+		/* Read-only lookahead from the same user buffer, so a keyword
+		 * starting at the end of this copy can be completed and broken
+		 * inside the current copy.  It is never written back.
+		 */
+		unsigned long left = copy_from_user(tail,
+			(void __user *)(src + copied), ABK_PIPE_SCAN_TAIL);
+
+		tail_len = ABK_PIPE_SCAN_TAIL - left;
+	}
+	abk_pipe_filter_page_range(page, offset, copied, tail, tail_len);
 	return copied;
 }
-''' % (KEYWORD_START, KEYWORD_FINAL, KEYWORD_OVERLAP)
-)
+'''
+) % (KEYWORD_START, KEYWORD_FINAL, KEYWORD_MAX)
 
 
 def die(msg):
@@ -318,8 +397,10 @@ def main():
         die("verification failed: expected helper definition plus call")
     if text.count("abk_pipe_filter_page_range(") != 2:
         die("verification failed: expected filter helper definition plus call")
-    if "ABK_PIPE_KEYWORD_PAD" not in text:
-        die("verification failed: fixed keyword window constant missing")
+    if text.count("abk_pipe_keyword_hit_len(") != 2:
+        die("verification failed: expected hit-length helper definition plus call")
+    if "ABK_PIPE_SCAN_WINDOW" not in text or "ABK_PIPE_SCAN_TAIL" not in text:
+        die("verification failed: scan window constants missing")
     if "static ssize_t\npipe_write(struct kiocb *iocb, struct iov_iter *from)\n{\n" not in text:
         die("verification failed: pipe_write definition changed")
 
@@ -327,7 +408,8 @@ def main():
         fh.write(text)
 
     print("[patch] " + REL_SRC + " (unprivileged pipe reads: ART/libart metadata zeroed; "
-          "keyword hits clear a fixed 50-byte window; system/root/allowlist keep full view)")
+          "30-byte steps with 45-byte window clear only the current window; "
+          "system/root/allowlist keep full view)")
     return 0
 
 
