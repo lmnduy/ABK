@@ -114,21 +114,25 @@ ABK 在 `fs/pipe.c` 中把两个 `copy_page_from_iter()` 调用替换为包装�
   全部清零。ART ClassLoader 的 vtable 校验读不到有效数据，无法枚举
   `ClassLinker::class_loaders_`；
 - 其他用户态 pipe copy 按 **30 字节步进、45 字节窗口（30 字节本体 + 15 字节
-  lookahead）** 扫描，每轮窗口独立使用大小写不敏感的 Shift-And 状态机。关键字族为
-  `lsposed`、`xposed`、`lspatch`、`lsplant`、`lsphooker`、`handlehooked`；其中
-  `handlehooked` 是 Duck 的 `handlehookedmethod` 的 12 字节前缀，完整 token 一旦被
-  该前缀命中就会被破坏，同时把最长匹配控制在 12 字节，保证 30+15 窗口足够；
+  lookahead）** 扫描。每个关键词各自维护独立 Shift-And state、独立 256 项字符 mask
+  和精确的 `len[k]`；循环内每处理一个字节固定更新 6 个关键词状态（不做内容相关的提前
+  退出）。命中时用该关键词自己的 `len[k]` 反推起点，不依赖“单 state + final 掩码 +
+  按最长词反推”，不存在同末位关键词互相误判的问题。关键字族为 `lsposed`、`xposed`、
+  `lspatch`、`lsplant`、`lsphooker`、`handlehooked`；其中 `handlehooked` 是 Duck 的
+  `handlehookedmethod` 的 12 字节前缀，完整 token 一旦被该前缀命中就会被破坏，同时把
+  最长匹配控制在 12 字节，保证 30+15 窗口足够；
 - 每个窗口只处理起点落在窗口前 30 字节内的关键字。由于窗口步进 30 且保留 15 字节
   重叠，任意位置的关键字起点都会完整落在某个窗口的 45 字节范围内（起点在最后一个
   15 字节内时，会成为下一个窗口的前 15 字节），因此**每个窗口独立重置状态也不会
-  漏掉跨窗口关键字**；
+  漏掉跨窗口关键字**。`ABK_PIPE_SCAN_TAIL` 取 `SCAN_WINDOW - SCAN_STEP = 15`，而不是
+  `KEYWORD_MAX - 1 = 11`，使窗口后 15 字节的起点由下一窗完整覆盖；
 - 命中后只清零该窗口：从窗口起点清到 `max(窗口起点 + 30, 命中关键字结尾)`，最大不
   超过 45 字节（通常 30–41 字节），不会清整个扫描段；窗口后面的剩余 lookahead 字节
   继续留给下一轮，新读入的字节把它补满，形成下一轮 45 字节窗口。清零范围严格裁剪到
   `[本次 copy 起点, 本次 copy 终点)`，**不会越过本次 copy 清到前次已缓冲的数据**；
 - 为处理“关键字起点在本次 copy 末尾、结尾在后续字节”的情况，对 `write(ITER_UBUF)`
-  读取源地址末尾之后最多 11 字节（`KEYWORD_MAX - 1`）的只读 lookahead，用于补完
-  关键字；这些 lookahead 字节不会被写回，也不会清到其他缓冲。上一轮的 15 字节
+  读取源地址末尾之后最多 15 字节（`SCAN_WINDOW - SCAN_STEP`）的只读 lookahead，用于
+  补完关键字；这些 lookahead 字节不会被写回，也不会清到其他缓冲。上一轮的 15 字节
   lookahead 在下一轮继续使用，避免固定 50 字节清零块形成指纹；
 - 这里仍保留内容匹配，而不是把普通应用的整块 ART 堆 pipe 写入全部清零：普通应用的
   Java `byte[]` 也可能通过 pipe 传输，整块清零会误伤正常 I/O。单遍窗口状态机避免逐
