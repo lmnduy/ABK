@@ -97,7 +97,7 @@ for keyword in KEYWORDS:
 KEYWORD_TABLE_C = "\n".join(
     "\t{\n"
     + "\n".join(
-        "\t\t" + ", ".join("0x%04xU" % mask for mask in masks[base:base + 8]) + ","
+        "\t\t" + ", ".join("0x%08xU" % mask for mask in masks[base:base + 8]) + ","
         for base in range(0, 256, 8)
     )
     + "\n\t},"
@@ -106,7 +106,7 @@ KEYWORD_TABLE_C = "\n".join(
 if KEYWORD_TABLE_C.count("0x") != KEYWORD_COUNT * 256:
     raise SystemExit("generated keyword mask table has an unexpected size")
 KEYWORD_LENGTHS_C = "\t" + ", ".join(str(length) for length in KEYWORD_LENGTHS) + ","
-KEYWORD_END_C = "\t" + ", ".join("0x%04xU" % end for end in KEYWORD_END) + ","
+KEYWORD_END_C = "\t" + ", ".join("0x%08xU" % end for end in KEYWORD_END) + ","
 
 HELPER = (
     r'''
@@ -132,19 +132,19 @@ static inline bool abk_pipe_hide_active(void)
 	return true;
 }
 
-/* Each keyword has its own case-insensitive Shift-And state and its own 256-entry
+/* Each keyword has its own u32 case-insensitive Shift-And state and its own 256-entry
  * character mask.  The loop below updates all six states for every byte with a fixed
  * amount of work, so no keyword can be misattributed to another keyword that ends at
  * the same position, and the supplied length is always the exact matching word length.
  */
 #define ABK_PIPE_KEYWORD_COUNT ''' + str(KEYWORD_COUNT) + r'''
-static const u16 abk_pipe_keyword_masks[ABK_PIPE_KEYWORD_COUNT][256] = {
+static const u32 abk_pipe_keyword_masks[ABK_PIPE_KEYWORD_COUNT][256] = {
 ''' + KEYWORD_TABLE_C + r'''
 };
 static const u8 abk_pipe_keyword_lengths[ABK_PIPE_KEYWORD_COUNT] = {
 ''' + KEYWORD_LENGTHS_C + r'''
 };
-static const u16 abk_pipe_keyword_end[ABK_PIPE_KEYWORD_COUNT] = {
+static const u32 abk_pipe_keyword_end[ABK_PIPE_KEYWORD_COUNT] = {
 ''' + KEYWORD_END_C + r'''
 };
 #define ABK_PIPE_SCAN_STEP 30
@@ -221,7 +221,7 @@ static void abk_pipe_filter_page_range(struct page *page, unsigned int page_offs
 	 */
 	for (window_start = 0; window_start < copy_len;
 	     window_start += ABK_PIPE_SCAN_STEP) {
-		u16 states[ABK_PIPE_KEYWORD_COUNT] = { 0 };
+		u32 states[ABK_PIPE_KEYWORD_COUNT] = { 0 };
 		size_t max_end = 0;
 		size_t scan_end = window_start + ABK_PIPE_SCAN_WINDOW;
 		size_t data_end = copy_len + tail_len;
@@ -238,9 +238,9 @@ static void abk_pipe_filter_page_range(struct page *page, unsigned int page_offs
 			else
 				byte = tail[i - copy_len];
 			for (k = 0; k < ABK_PIPE_KEYWORD_COUNT; k++) {
-				u16 mask = abk_pipe_keyword_masks[k][byte];
-				u16 next = (u16)(((states[k] << 1) & mask) |
-						 (mask & 1U));
+				u32 mask = abk_pipe_keyword_masks[k][byte];
+				u32 next = ((states[k] << 1) & mask) |
+					   (mask & 1U);
 				size_t len;
 
 				states[k] = next;
@@ -378,8 +378,8 @@ def main():
         die("verification failed: expected filter helper definition plus call")
     if text.count("abk_pipe_keyword_masks") != 2:
         die("verification failed: expected per-keyword mask table definition plus use")
-    if "u16 states[ABK_PIPE_KEYWORD_COUNT]" not in text:
-        die("verification failed: per-keyword state array missing")
+    if "u32 states[ABK_PIPE_KEYWORD_COUNT]" not in text:
+        die("verification failed: per-keyword u32 state array missing")
     if "ABK_PIPE_SCAN_TAIL (ABK_PIPE_SCAN_WINDOW - ABK_PIPE_SCAN_STEP)" not in text:
         die("verification failed: 15-byte lookahead definition missing")
     if "static ssize_t\npipe_write(struct kiocb *iocb, struct iov_iter *from)\n{\n" not in text:

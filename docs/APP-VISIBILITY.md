@@ -114,7 +114,7 @@ ABK 在 `fs/pipe.c` 中把两个 `copy_page_from_iter()` 调用替换为包装�
   全部清零。ART ClassLoader 的 vtable 校验读不到有效数据，无法枚举
   `ClassLinker::class_loaders_`；
 - 其他用户态 pipe copy 按 **30 字节步进、45 字节窗口（30 字节本体 + 15 字节
-  lookahead）** 扫描。每个关键词各自维护独立 Shift-And state、独立 256 项字符 mask
+  lookahead）** 扫描。每个关键词各自维护独立 u32 Shift-And state、独立 256 项字符 mask
   和精确的 `len[k]`；循环内每处理一个字节固定更新 6 个关键词状态（不做内容相关的提前
   退出）。命中时用该关键词自己的 `len[k]` 反推起点，不依赖“单 state + final 掩码 +
   按最长词反推”，不存在同末位关键词互相误判的问题。关键字族为 `lsposed`、`xposed`、
