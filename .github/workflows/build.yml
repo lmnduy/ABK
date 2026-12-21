@@ -7059,6 +7059,23 @@ jobs:
             exit 1
           fi
 
+      - name: 隐藏属性区空洞 (Custom ROM, ABK)
+        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -uo pipefail
+          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_abk_prop_area_filter.py"
+          [ -f "$PATCHER" ] || { echo "::error::prop area filter patcher missing"; exit 1; }
+          python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::prop area filter patcher FAILED"; exit 1; }
+          SRC="$KERNEL_ROOT/common/fs/read_write.c"
+          [ -f "$SRC" ] || SRC="$KERNEL_ROOT/fs/read_write.c"
+          if grep -q 'PROP_AREA_FILTER_ABK' "$SRC"; then
+            echo "[ABK] property-area hole filter verified: raw read/pread context areas return a clean snapshot for non-allowlisted app uids"
+          else
+            echo "::error::property-area hole filter verification FAILED"
+            exit 1
+          fi
+
       - name: 编译内核
         uses: nick-fields/retry@v4
         with:

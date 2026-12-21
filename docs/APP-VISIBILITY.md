@@ -97,6 +97,30 @@ u:object_r:zygisk_file:、u:object_r:yukizygisk_file:、u:r:kp:
 BakaSU 的 `ksu_handle_selinux_inode_setxattr()` LSM hook 也加了同一个 allowlist 豁免，
 确保 allowlist 应用不会被内核自带的 selinux_hide 路径拦下。
 
+## 6. ART 内存关键字过滤（`patch_abk_pipe_mem_hide.py`）
+
+Duck Detector 等检测器的 LSPosed 内存探针使用 `PipeMemoryReader`：对目标地址执行
+`write(pipe_fd, address, len)`，靠 pipe 的 `copy_from_user` 把自己进程的内存复制进管道，
+再从管道 `read` 回来做关键字扫描和 `ClassLinker::class_loaders_` 统计。这样能避开
+`/proc/self/mem` 的 page-fault 痕迹。
+
+ABK 在 `fs/pipe.c` 中把两个 `copy_page_from_iter()` 调用替换为包装函数
+`abk_pipe_copy_page_from_iter()`，**只改本次 pipe copy 的页面内容**，不改源内存、VMA 或映射：
+
+- 门控与其他 ABK 可见性规则一致：`uid < 10000`、root、以及
+  `__ksu_is_allow_uid_for_current(uid)` 为真的应用保留完整视图；只有未被 KSU allowlist
+  授权的普通 app uid 进入过滤；
+- 若源地址落在 backing file 为 `libart.so` / `libartd.so` 的 VMA 中，本次 copy 的字节
+  全部清零。ART ClassLoader 的 vtable 校验读不到有效数据，无法枚举
+  `ClassLinker::class_loaders_`；
+- 其他用户态 pipe copy 中，大小写不敏感地匹配以下关键字并写入 NUL：
+  `lsposed`、`xposed`、`lspatch`、`lsplant`、`lsphooker`、`handlehookedmethod`
+  （覆盖 Duck/常见 LSPosed 检测关键字及其包含关系）。
+
+限制：该 hook 只覆盖 `fs/pipe.c` 的 pipe write copy 路径。进程直接读自己的内存、
+`/proc/pid/mem`、`process_vm_readv`、`vmsplice` 等其他路径不在本 hook 内；直接用户态
+`memcpy` 本来也不经过内核，无法由内核拦截。当前 Duck 的 heap/ART 探针走的是 pipe 路径。
+
 ## 内核参数
 
 `CONFIG_USER_NS=y` + `CONFIG_NAMESPACES=y`：容器与部分 root 工具需要。
