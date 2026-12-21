@@ -77,8 +77,35 @@ apply_path_file() {
     done < "$f"
 }
 
+# ABK STRONGBOX_DECL_ABK: the StrongBox declaration family that the HMA manager
+# writes to extra_paths.txt when hideStrongBox is on (two VINTF fragments, the
+# permissions XML, the init service rc and the HAL executable).  If the manager
+# only wrote the older VINTF pair, hide the remaining files as well: Chunqiu
+# 4.6.9 reads the init rc/permissions XML to prove StrongBox exists and reports
+# "StrongBox 特性被遮蔽" when the feature table was masked but those files remain.
+STRONGBOX_DECL_PATHS="
+/odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml
+/odm/etc/vintf/manifest/android.hardware.security.sharedsecret3-service.strongbox.nxp.xml
+/odm/etc/permissions/android.hardware.hardware_keystore.jc-strongbox-keymint3.nxp.xml
+/odm/etc/init/android.hardware.security.keymint3-service.strongbox.nxp.rc
+/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp
+"
+
+strongbox_declarations_enabled() {
+    [ -f "$BASE/extra_paths.txt" ] || return 1
+    grep -qi 'strongbox' "$BASE/extra_paths.txt" 2>/dev/null
+}
+
+apply_strongbox_declarations() {
+    strongbox_declarations_enabled || return 0
+    for p in $STRONGBOX_DECL_PATHS; do
+        hide_path "$p"
+    done
+}
+
 apply_path_file "$BASE/targets.txt"
 apply_path_file "$BASE/extra_paths.txt"
+apply_strongbox_declarations
 apply_pkg_file "$BASE/pkgs.txt"
 apply_pkg_file "$BASE/hide_app_dirs.txt"
 

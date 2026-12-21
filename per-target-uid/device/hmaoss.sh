@@ -200,6 +200,25 @@ cp "$MODDIR/module.prop.bak" "$MODDIR/module.prop"
             esac
         done < "$EXTRA_FILE"
     fi
+
+    # ABK STRONGBOX_DECL_ABK: the complete StrongBox declaration family.  The
+    # HMA manager writes these files to extra_paths.txt while hideStrongBox is
+    # on; hide all of them here as well so an older manager that only listed the
+    # two VINTF fragments cannot leave the init service rc / permissions XML /
+    # HAL binary readable.  HMA-OSS's own sync.sh does the same per target UID.
+    STRONGBOX_DECL_PATHS="
+/odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml
+/odm/etc/vintf/manifest/android.hardware.security.sharedsecret3-service.strongbox.nxp.xml
+/odm/etc/permissions/android.hardware.hardware_keystore.jc-strongbox-keymint3.nxp.xml
+/odm/etc/init/android.hardware.security.keymint3-service.strongbox.nxp.rc
+/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp
+"
+    if [ -s "$EXTRA_FILE" ] && grep -qi 'strongbox' "$EXTRA_FILE" 2>/dev/null; then
+        for _p in $STRONGBOX_DECL_PATHS; do
+            add_sus_path "$_p" "-1" 0
+        done
+    fi
+
     # ABK: per-target hiding (mirrors the API layer per target)
     #   targets.txt lines are "<targetPkg><TAB><hiddenPkg>"
     TARGETS_FILE="$SUSFS_DIR/targets.txt"

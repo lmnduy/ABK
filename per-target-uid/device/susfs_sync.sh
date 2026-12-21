@@ -193,6 +193,25 @@ if [ -s "$EXTRA_FILE" ]; then
     done < "$EXTRA_FILE"
 fi
 
+# ABK STRONGBOX_DECL_ABK: when the HMA manager's hideStrongBox switch is on it
+# lists the StrongBox declaration files in extra_paths.txt.  Hide the complete
+# family (VINTF fragments, permissions XML, init service rc, HAL binary) even if
+# the manager only wrote the older two VINTF fragments.  This is the standalone
+# ABK fallback; HMA-OSS's own sync.sh applies the same files per target UID and
+# honours strongbox_exempt.txt.
+STRONGBOX_DECL_PATHS="
+/odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml
+/odm/etc/vintf/manifest/android.hardware.security.sharedsecret3-service.strongbox.nxp.xml
+/odm/etc/permissions/android.hardware.hardware_keystore.jc-strongbox-keymint3.nxp.xml
+/odm/etc/init/android.hardware.security.keymint3-service.strongbox.nxp.rc
+/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp
+"
+if [ -s "$EXTRA_FILE" ] && grep -qi 'strongbox' "$EXTRA_FILE" 2>/dev/null; then
+    for _p in $STRONGBOX_DECL_PATHS; do
+        add_sus_path "$_p" "-1" 0
+    done
+fi
+
 # ABK: per-target hiding (mirrors the API layer per target)
 mkdir -p /data/local/tmp/.hma_hf_probe 2>/dev/null
 if "$KSU_SUSFS" add_sus_path_hide_from /data/local/tmp/.hma_hf_probe 0 >/dev/null 2>&1; then

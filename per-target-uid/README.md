@@ -32,6 +32,31 @@ SUSFS 自带的 `add_hidden_uid` 是**全局**表，隐藏一个包会让所有�
 | `device/hma_late_sync.sh` | `service.d` 延迟补跑（CE 解锁后） |
 | `.github/workflows/build-ksu-susfs.yml` | CI：拉取指定 SUSFS 版本 → 打补丁 → 编 CLI → 出 artifact |
 
+## StrongBox 声明文件（2026-12-21）
+
+HMA-OSS 的「隐藏 StrongBox」开关打开时，`/data/adb/hma_susfs/extra_paths.txt` 会写入
+StrongBox 的磁盘声明文件。只隐藏两个 VINTF 片段不够：春秋 Native Check 4.6.9 的
+`detectLineageVintf` / `detectLineagePermissions` / `detectLineageInitService` 探针会直接
+打开这些文件；实测 `init` 服务 rc 仍可读时，检测器会把「特性表被删但声明文件仍在」
+报成 `StrongBox 特性被遮蔽`。
+
+完整的声明文件集合：
+
+```text
+/odm/etc/vintf/manifest/android.hardware.security.keymint3-service.strongbox.nxp.xml
+/odm/etc/vintf/manifest/android.hardware.security.sharedsecret3-service.strongbox.nxp.xml
+/odm/etc/permissions/android.hardware.hardware_keystore.jc-strongbox-keymint3.nxp.xml
+/odm/etc/init/android.hardware.security.keymint3-service.strongbox.nxp.rc
+/odm/bin/hw/android.hardware.security.keymint-service.strongbox-nxp
+```
+
+* HMA-OSS 的 `device/susfs_sync.sh`（即 `SusfsSyncer.STRONGBOX_DECLARATION_PATHS`）
+  是权威实现：按目标 UID（含隔离 worker）隐藏，并遵守 `strongbox_exempt.txt`。
+* 本目录的 `device/susfs_sync.sh`、`device/hmaoss.sh` 以及仓库根目录的
+  `modules/abk_hma_susfs/sync.sh` 是 ABK 侧的兜底：只要 `extra_paths.txt` 中出现任一
+  `strongbox` 路径（即开关为开），就把上述五个文件补进隐藏表，避免旧版管理器只写了
+  VINTF 两件套时留下泄漏。
+
 ## 内核侧 ABI
 
 ```c
