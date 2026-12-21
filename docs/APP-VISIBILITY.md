@@ -113,13 +113,46 @@ ABK 在 `fs/pipe.c` 中把两个 `copy_page_from_iter()` 调用替换为包装�
 - 若源地址落在 backing file 为 `libart.so` / `libartd.so` 的 VMA 中，本次 copy 的字节
   全部清零。ART ClassLoader 的 vtable 校验读不到有效数据，无法枚举
   `ClassLinker::class_loaders_`；
-- 其他用户态 pipe copy 中，大小写不敏感地匹配以下关键字并写入 NUL：
+- 其他用户态 pipe copy 使用一个大小写不敏感的 Shift-And 状态机匹配
   `lsposed`、`xposed`、`lspatch`、`lsplant`、`lsphooker`、`handlehookedmethod`
-  （覆盖 Duck/常见 LSPosed 检测关键字及其包含关系）。
+  （覆盖 Duck/常见 LSPosed 检测关键字及其包含关系）；关键词各占一段连续 bit，之间留
+  永久为 0 的保护位。状态机始终扫描完整范围，没有按内容提前退出；**一旦命中，只清零
+  以命中点为中心的固定大小窗口**：最长关键字 18 字节 + 两侧各 16 字节安全边，共 50
+  字节（页边界裁剪），而不是清零整个扫描段，也不只是替换关键字自身的字节。命中后重置
+  状态机并继续固定扫描，避免窗口外的无关数据被误杀；
+- 这里仍保留内容匹配，而不是把普通应用的整块 ART 堆 pipe 写入全部清零：普通应用的
+  Java `byte[]` 也可能通过 pipe 传输，整块清零会误伤正常 I/O。当前实现只对命中关键字的
+  位置清固定窗口，并使用单遍自动机避免逐关键字嵌套循环和内容相关的提前返回，从而减少
+  时序侧信道暴露。
 
 限制：该 hook 只覆盖 `fs/pipe.c` 的 pipe write copy 路径。进程直接读自己的内存、
 `/proc/pid/mem`、`process_vm_readv`、`vmsplice` 等其他路径不在本 hook 内；直接用户态
 `memcpy` 本来也不经过内核，无法由内核拦截。当前 Duck 的 heap/ART 探针走的是 pipe 路径。
+关键字匹配以单次 pipe page 拷贝为单位（含少量向前重叠），跨两个独立 page 才拼出的
+关键字不保证隐藏。
+
+## 7. 属性区空洞过滤（`patch_abk_prop_area_filter.py`）
+
+Duck 的 Custom ROM 探针通过 `pread64()` 读取 `/dev/__properties__/<context>` 的
+bionic property area 布局，检查 `bytes_used` 范围内未被 trie/属性占用的空洞。
+2026-12-21 实测 `u:object_r:system_prop:s0` 在 `@0x119d0+140` 有一个删除属性后留下的
+空洞，触发 Custom ROM 的 `modificationScan` 1 个信号；System Properties 的原生
+prop-area 检查也走同一条读取路径。
+
+ABK 在 `fs/read_write.c::vfs_read()` 中，在 `rw_verify_area()` 之后、真实文件读取之前，
+对满足条件的目标返回一个最小合法 property area：
+
+- 调用者是未授权普通 app（`uid >= 10000` 且不在 KSU allowlist）；系统应用、root、
+  KSU allowlist 应用仍读取真实文件；
+- 目标文件：父目录名为 `__properties__`、文件名以 `u:` 开头的 context area 文件；
+  `property_info`、`properties_serial` 保持真实；
+- 返回合成 header（`bytes_used=112`、正确的 magic/version）+ 全零 data area
+  （空 root trie + Android 11+ dirty backup），因此没有空洞、没有属性条目；
+- `libc` 常规属性访问走 `mmap()`，不经过 `vfs_read()`，仍看到真实视图。
+
+限制：只覆盖 `read`/`pread64`；直接 `mmap` property area 的检查不在此 hook 内。Duck 当前
+Custom ROM/SystemProperties 的 layout 检查使用 `pread64`，因此会看到干净结果；普通属性 API
+（`__system_property_get`、`Build`、reflection）不受影响。
 
 ## 内核参数
 
