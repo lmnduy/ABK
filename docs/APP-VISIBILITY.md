@@ -195,6 +195,7 @@ Custom ROM/SystemProperties 的 layout 检查使用 `pread64`，因此会看到�
 | 时间 | 内核 | 结果 |
 |---|---|---|
 | 2026-11-17 | `ab10005064` | `policy: applied 2146, deferred 245, failed 0`；`/data/local/tmp` 可 stat、子项 ENOENT；`/dev/pts/ptmx` 可 stat；droidspace 运行时 Duck 通过 |
+| 2026-12-22 | `63fa80c` | 用户刷入最终 AK3 后确认 Duck Detector Memory DANGER 消失；Custom ROM 属性区空洞已清除；LSPosed 保持 coverage-reduced（ART ClassLoader count unavailable，无 warning），runtime heap 关键字已被窗口过滤 |
 
 ## 更新日志
 
@@ -317,11 +318,12 @@ Custom ROM/SystemProperties 的 layout 检查使用 `pread64`，因此会看到�
   `125362d` / run `50854398837` 是触发 `2026.12.22 01:43` Memory 回归的版本。
   最终产物 `BakaSU_kernel-android14-6.1-138` 中的 AnyKernel3 包为
   `android14-6.1.138-2025-06-AnyKernel3.zip`。
-- **验证**：按用户要求未自动刷入 AK3，等待用户自行刷入后回传 Duck 报告。预期 `01:43`
-  报告中的 Memory DANGER 高/中风险项全部消失：self-text/Continuous 由可执行映射跳过
-  关键字过滤恢复，libart CRC 与 ELF program header 由仅清 8 字节非可执行 vtable 读恢复，
-  maps+smaps 与 Loader visibility 回到之前的 Observation/partial coverage；Custom ROM
-  的 property-area 空洞信号已清除；LSPosed warning 消失，ART ClassLoader count 探针因
-  libart vtable 指针读被清零而保持 unavailable/coverage-reduced，runtime heap 关键字
-  被非可执行匿名映射窗口过滤。若要求 LSPosed 卡片显示完整 allClear，需要改检测器或实际
-  ART classloader 注册，内核不会伪造合法的 classloader count。
+- **验证**：首版 `125362d` 的 `2026.12.22 01:43` Memory 回归已由 `63fa80c` 修复；
+  用户刷入最终 AK3（run `50862154262`）后确认 **Memory DANGER 消失，问题解决**。
+  最终状态：`Own executable text` / `Continuous own executable text` 恢复匹配，libart
+  ELF `.text` CRC 与可执行段识别恢复，maps+smaps 与 Loader visibility 回到之前的
+  Observation/partial coverage；Custom ROM 的 property-area 空洞信号保持清除；LSPosed
+  warning 消失，ART ClassLoader count 探针因 libart vtable 8 字节指针读被清零而保持
+  unavailable/coverage-reduced，runtime heap 关键字被非可执行匿名映射窗口过滤。
+  若要求 LSPosed 卡片显示完整 allClear，需要改检测器或实际 ART classloader 注册，内核
+  不会伪造合法的 classloader count。
