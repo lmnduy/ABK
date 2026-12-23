@@ -6930,12 +6930,15 @@ jobs:
           fi
 
           PROC="$KERNEL_ROOT/common/fs/proc/array.c"
+          BASE="$KERNEL_ROOT/common/fs/proc/base.c"
           SYS="$KERNEL_ROOT/common/kernel/sys.c"
           if grep -q 'ABK_ISOLATED_VIEW' "$PROC" \
             && grep -q 'abk_status_uid' "$PROC" \
+            && grep -q 'ABK_ISOLATED_VIEW' "$BASE" \
+            && grep -q 'abk_iso_proc_fix_owner' "$BASE" \
             && grep -q 'ABK_ISOLATED_VIEW' "$SYS" \
             && grep -q 'abk_identity_uid' "$SYS"; then
-            echo "[ABK] isolated /proc and UID-syscall view mapping verified (target UID/GID for self reads)"
+            echo "[ABK] isolated /proc status, proc metadata and UID-syscall view mapping verified (target UID/GID; system/root keep real)"
           else
             echo "::error::ABK isolated view mapping verification FAILED"
             exit 1

@@ -24,6 +24,7 @@ import sys
 
 MARKER = "ABK_ISOLATED_VIEW"
 PROC_REL = os.path.join("fs", "proc", "array.c")
+BASE_REL = os.path.join("fs", "proc", "base.c")
 SYS_REL = os.path.join("kernel", "sys.c")
 
 PROC_INCLUDE_ANCHOR = "#include <linux/sched/mm.h>\n"
@@ -40,34 +41,33 @@ PROC_HELPER_ANCHOR = (
     "\t\t\tstruct pid *pid, struct task_struct *task)\n"
 )
 PROC_HELPER = r'''#ifdef CONFIG_KSU_SUSFS
-/* ABK_ISOLATED_VIEW_ABK: for an isolated/app-zygote worker reading its own
- * status, report the target app's UID/GID.  A reader in another thread group
- * (system_server, root, another app) still sees the real isolated values.
+/* ABK_ISOLATED_VIEW_ABK: an app reader (the target main process or one of its
+ * isolated workers) must not see a worker's real isolated UID.  System/root
+ * readers keep the real UID; ordinary/other app readers are not shown the
+ * worker's real isolated UID either.  PID/Tgid are intentionally untouched.
  */
 static kuid_t abk_status_uid(struct task_struct *task, kuid_t orig)
 {
-	uid_t self = current_uid().val;
-	uid_t mapped;
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	uid_t task_uid = __kuid_val(task_uid(task));
 
-	if (task->tgid != current->tgid)
+	if (target < 10000)
 		return orig;
-	mapped = susfs_abk_effective_caller_uid(self);
-	if (mapped == self)
+	if (task_uid < 90000 || task_uid > 99999)
 		return orig;
-	return KUIDT_INIT(mapped);
+	return KUIDT_INIT(target);
 }
 
 static kgid_t abk_status_gid(struct task_struct *task, kgid_t orig)
 {
-	uid_t self = current_uid().val;
-	uid_t mapped;
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	uid_t task_uid = __kuid_val(task_uid(task));
 
-	if (task->tgid != current->tgid)
+	if (target < 10000)
 		return orig;
-	mapped = susfs_abk_effective_caller_uid(self);
-	if (mapped == self)
+	if (task_uid < 90000 || task_uid > 99999)
 		return orig;
-	return KGIDT_INIT(mapped);
+	return KGIDT_INIT(target);
 }
 #endif
 
@@ -90,6 +90,65 @@ PROC_REPLACEMENTS = (
      "from_kgid_munged(user_ns, abk_status_gid(p, cred->sgid))"),
     ("from_kgid_munged(user_ns, cred->fsgid)",
      "from_kgid_munged(user_ns, abk_status_gid(p, cred->fsgid))"),
+)
+
+BASE_INCLUDE_ANCHOR = "#include <linux/sched/mm.h>\n"
+BASE_INCLUDE_ADD = (
+    BASE_INCLUDE_ANCHOR
+    + "#ifdef CONFIG_KSU_SUSFS\n"
+    + "#include <linux/susfs.h> /* ABK " + MARKER + " */\n"
+    + "#include <linux/uidgid.h> /* ABK " + MARKER + " */\n"
+    + "#endif\n"
+)
+
+BASE_HELPER_ANCHOR = (
+    "int pid_getattr(struct user_namespace *mnt_userns, const struct path *path,\n"
+    "\t\tstruct kstat *stat, u32 request_mask, unsigned int query_flags)\n"
+)
+BASE_HELPER = r'''#ifdef CONFIG_KSU_SUSFS
+/* ABK_ISOLATED_VIEW_ABK: procfs getattr is per-reader; keep the real owner
+ * for system/root, but do not expose an isolated worker's real UID to app
+ * readers.  The on-disk inode owner is not changed, so root/system still see
+ * the real isolated identity.
+ */
+static void abk_iso_proc_fix_owner(struct kstat *stat)
+{
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	uid_t owner = __kuid_val(stat->uid);
+
+	if (target < 10000)
+		return;
+	if (owner < 90000 || owner > 99999)
+		return;
+	stat->uid = KUIDT_INIT(target);
+	stat->gid = KGIDT_INIT(target);
+}
+#endif
+
+'''
+
+BASE_PID_OLD = (
+    "\t\ttask_dump_owner(task, inode->i_mode, &stat->uid, &stat->gid);\n"
+    "\t}\n"
+    "\trcu_read_unlock();\n"
+)
+BASE_PID_NEW = (
+    "\t\ttask_dump_owner(task, inode->i_mode, &stat->uid, &stat->gid);\n"
+    "\t\tabk_iso_proc_fix_owner(stat);\n"
+    "\t}\n"
+    "\trcu_read_unlock();\n"
+)
+
+BASE_TASK_OLD = (
+    "\tstruct inode *inode = d_inode(path->dentry);\n"
+    "\tstruct task_struct *p = get_proc_task(inode);\n"
+    "\tgeneric_fillattr(&init_user_ns, inode, stat);\n"
+)
+BASE_TASK_NEW = (
+    "\tstruct inode *inode = d_inode(path->dentry);\n"
+    "\tstruct task_struct *p = get_proc_task(inode);\n"
+    "\tgeneric_fillattr(&init_user_ns, inode, stat);\n"
+    "\tabk_iso_proc_fix_owner(stat);\n"
 )
 
 SYS_INCLUDE_ANCHOR = "#include <linux/uidgid.h>\n"
@@ -163,6 +222,33 @@ def resolve(root, rel):
     die("expected file not found: " + rel + " (looked in <root>/common and <root>)")
 
 
+def patch_base(path):
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    if MARKER in text:
+        print("[skip] " + BASE_REL + " (already patched)")
+        return
+    if text.count(BASE_INCLUDE_ANCHOR) != 1:
+        die("base include anchor matched %d times in %s"
+            % (text.count(BASE_INCLUDE_ANCHOR), path))
+    if text.count(BASE_HELPER_ANCHOR) != 1:
+        die("pid_getattr anchor matched %d times in %s"
+            % (text.count(BASE_HELPER_ANCHOR), path))
+    if text.count(BASE_PID_OLD) != 1:
+        die("pid_getattr owner anchor matched %d times in %s"
+            % (text.count(BASE_PID_OLD), path))
+    if text.count(BASE_TASK_OLD) != 1:
+        die("proc_task_getattr anchor matched %d times in %s"
+            % (text.count(BASE_TASK_OLD), path))
+    text = text.replace(BASE_INCLUDE_ANCHOR, BASE_INCLUDE_ADD, 1)
+    text = text.replace(BASE_HELPER_ANCHOR, BASE_HELPER + BASE_HELPER_ANCHOR, 1)
+    text = text.replace(BASE_PID_OLD, BASE_PID_NEW, 1)
+    text = text.replace(BASE_TASK_OLD, BASE_TASK_NEW, 1)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    print("[patch] " + BASE_REL + " (per-reader proc inode owner view follows target UID/GID)")
+
+
 def patch_proc(path):
     with open(path, "r", encoding="utf-8", newline="") as fh:
         text = fh.read()
@@ -217,6 +303,7 @@ def main():
         return 2
     root = sys.argv[1]
     patch_proc(resolve(root, PROC_REL))
+    patch_base(resolve(root, BASE_REL))
     patch_sys(resolve(root, SYS_REL))
     return 0
 
