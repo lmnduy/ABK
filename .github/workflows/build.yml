@@ -6889,8 +6889,10 @@ jobs:
             && grep -q 'susfs_abk_target_main_cred' "$SRC" \
             && grep -q 'susfs_abk_target_main_secid' "$SRC" \
             && grep -q 'susfs_abk_target_seccomp_mode' "$SRC" \
+            && grep -q 'susfs_abk_target_uid_for_task' "$SRC" \
+            && grep -q 'susfs_abk_note_isolated_target' "$SRC" \
             && grep -q 'susfs_abk_target_main_cred' "$HDR"; then
-            echo "[ABK] isolated target mapping verified (mode-5 target package table + effective caller + target-main identity/cred/seccomp snapshot)"
+            echo "[ABK] isolated target mapping verified (mode-5 target package table + effective caller + reverse UID map + target-main identity/cred/seccomp snapshot)"
           else
             echo "::error::ABK isolated target mapping verification FAILED"
             exit 1
@@ -6950,6 +6952,7 @@ jobs:
             && grep -q 'ABK_ISOLATED_VIEW' "$BASE" \
             && grep -q 'abk_iso_proc_fix_owner' "$BASE" \
             && grep -q 'abk_hide_isolated_task' "$BASE" \
+            && grep -q 'susfs_abk_target_uid_for_task' "$BASE" \
             && grep -q 'abk_iso_proc_attr_secid' "$BASE" \
             && grep -q 'susfs_abk_target_main_cmd' "$BASE" \
             && grep -q 'ABK_ISOLATED_VIEW' "$GROUPS_SRC" \

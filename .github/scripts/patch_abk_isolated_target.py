@@ -111,6 +111,38 @@ static int abk_iso_current_pkg(char *out, size_t out_len)
 	return i > 0;
 }
 
+static int abk_iso_task_pkg(struct task_struct *task, char *out,
+			    size_t out_len)
+{
+	struct mm_struct *mm;
+	unsigned long arg_start;
+	char buf[ABK_ISO_PKG_MAX];
+	int got, i;
+
+	if (!task || !out_len)
+		return 0;
+	mm = get_task_mm(task);
+	if (!mm)
+		return 0;
+	spin_lock(&mm->arg_lock);
+	arg_start = mm->arg_start;
+	spin_unlock(&mm->arg_lock);
+	if (!arg_start) {
+		mmput(mm);
+		return 0;
+	}
+	got = access_remote_vm(mm, arg_start, buf, sizeof(buf) - 1,
+			       FOLL_ANON);
+	mmput(mm);
+	if (got <= 0)
+		return 0;
+	buf[got] = '\0';
+	for (i = 0; i < (int)out_len - 1 && buf[i] && buf[i] != ':'; i++)
+		out[i] = buf[i];
+	out[i] = '\0';
+	return i > 0;
+}
+
 static uid_t abk_iso_parent_target_uid(void)
 {
 	struct task_struct *parent;
@@ -128,6 +160,20 @@ static uid_t abk_iso_parent_target_uid(void)
 	return uid;
 }
 
+#define ABK_ISO_UID_FIRST 90000
+#define ABK_ISO_UID_SLOTS 10000
+static uid_t abk_iso_target_uid[ABK_ISO_UID_SLOTS];
+
+void susfs_abk_note_isolated_target(uid_t iso, uid_t target)
+{
+	if (iso < ABK_ISO_UID_FIRST ||
+	    iso >= ABK_ISO_UID_FIRST + ABK_ISO_UID_SLOTS)
+		return;
+	if (target < 10000)
+		return;
+	WRITE_ONCE(abk_iso_target_uid[iso - ABK_ISO_UID_FIRST], target);
+}
+
 uid_t susfs_abk_effective_caller_uid(uid_t caller)
 {
 	char pkg[ABK_ISO_PKG_MAX];
@@ -137,13 +183,39 @@ uid_t susfs_abk_effective_caller_uid(uid_t caller)
 		return caller;
 	if (abk_iso_current_pkg(pkg, sizeof(pkg))) {
 		target = abk_iso_pkg_lookup(pkg);
-		if (target >= 10000)
+		if (target >= 10000) {
+			susfs_abk_note_isolated_target(caller, target);
 			return target;
+		}
 	}
 	target = abk_iso_parent_target_uid();
+	if (target >= 10000) {
+		susfs_abk_note_isolated_target(caller, target);
+		return target;
+	}
+	return caller;
+}
+
+uid_t susfs_abk_target_uid_for_task(struct task_struct *task)
+{
+	uid_t iso = __kuid_val(task_uid(task));
+	uid_t target;
+	char pkg[ABK_ISO_PKG_MAX];
+
+	if (iso < ABK_ISO_UID_FIRST ||
+	    iso >= ABK_ISO_UID_FIRST + ABK_ISO_UID_SLOTS)
+		return iso;
+	target = READ_ONCE(abk_iso_target_uid[iso - ABK_ISO_UID_FIRST]);
 	if (target >= 10000)
 		return target;
-	return caller;
+	if (abk_iso_task_pkg(task, pkg, sizeof(pkg))) {
+		target = abk_iso_pkg_lookup(pkg);
+		if (target >= 10000) {
+			susfs_abk_note_isolated_target(iso, target);
+			return target;
+		}
+	}
+	return 0;
 }
 
 /* ABK target-main identity snapshot: a normal target app main thread reports
@@ -329,6 +401,7 @@ def main():
         "#include <linux/list.h>\n"
         "#include <linux/rcupdate.h>\n"
         "#include <linux/security.h>\n"
+        "#include <linux/spinlock.h>\n"
         "#include <linux/string.h>\n"
         "#include <linux/uidgid.h>\n"
     )
@@ -372,6 +445,8 @@ def main():
         hdr = hdr.replace(
             "uid_t susfs_abk_effective_caller_uid(uid_t caller); /* ABK " + MARKER + " */\n",
             "uid_t susfs_abk_effective_caller_uid(uid_t caller); /* ABK " + MARKER + " */\n"
+            "void susfs_abk_note_isolated_target(uid_t iso, uid_t target); /* ABK " + MARKER + " */\n"
+            "uid_t susfs_abk_target_uid_for_task(struct task_struct *task); /* ABK " + MARKER + " */\n"
             "void susfs_abk_note_target_main(uid_t uid, pid_t pid, pid_t ppid, const char *comm); /* ABK " + MARKER + " */\n"
             "pid_t susfs_abk_target_main_pid(uid_t uid); /* ABK " + MARKER + " */\n"
             "pid_t susfs_abk_target_main_ppid(uid_t uid); /* ABK " + MARKER + " */\n"

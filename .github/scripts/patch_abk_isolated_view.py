@@ -381,10 +381,16 @@ static bool abk_hide_isolated_task(struct task_struct *task)
 {
 	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
 	uid_t task_uid = __kuid_val(task_uid(task));
+	uid_t task_target;
 
 	if (target < 10000)
 		return false;
-	return task_uid >= 90000 && task_uid <= 99999;
+	if (task_uid < 90000 || task_uid > 99999)
+		return false;
+	task_target = susfs_abk_target_uid_for_task(task);
+	if (task_target >= 10000 && task_target == target)
+		return false;
+	return true;
 }
 
 static u32 abk_iso_proc_attr_secid(struct task_struct *task)
