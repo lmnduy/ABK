@@ -6940,7 +6940,7 @@ jobs:
 
           PROC="$KERNEL_ROOT/common/fs/proc/array.c"
           BASE="$KERNEL_ROOT/common/fs/proc/base.c"
-          GROUPS="$KERNEL_ROOT/common/kernel/groups.c"
+          GROUPS_SRC="$KERNEL_ROOT/common/kernel/groups.c"
           SYS="$KERNEL_ROOT/common/kernel/sys.c"
           if grep -q 'ABK_ISOLATED_VIEW' "$PROC" \
             && grep -q 'abk_status_uid' "$PROC" \
@@ -6952,8 +6952,8 @@ jobs:
             && grep -q 'abk_hide_isolated_task' "$BASE" \
             && grep -q 'abk_iso_proc_attr_secid' "$BASE" \
             && grep -q 'susfs_abk_target_main_cmd' "$BASE" \
-            && grep -q 'ABK_ISOLATED_VIEW' "$GROUPS" \
-            && grep -q 'susfs_abk_target_main_cred' "$GROUPS" \
+            && grep -q 'ABK_ISOLATED_VIEW' "$GROUPS_SRC" \
+            && grep -q 'susfs_abk_target_main_cred' "$GROUPS_SRC" \
             && grep -q 'ABK_ISOLATED_VIEW' "$SYS" \
             && grep -q 'abk_identity_uid' "$SYS" \
             && grep -q 'abk_identity_pid' "$SYS" \
