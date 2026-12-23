@@ -145,6 +145,67 @@ uid_t susfs_abk_effective_caller_uid(uid_t caller)
 		return target;
 	return caller;
 }
+
+/* ABK target-main identity snapshot: a normal target app main thread reports
+ * its own PID/PPID/comm once through Binder.  Isolated workers of that UID
+ * then present the same PID/PPID/comm to app/system readers, while
+ * system/root continue to read the real isolated task values directly. */
+#define ABK_TARGET_UID_FIRST 10000
+#define ABK_TARGET_UID_SLOTS 10000
+static pid_t abk_target_main_pid[ABK_TARGET_UID_SLOTS];
+static pid_t abk_target_main_ppid[ABK_TARGET_UID_SLOTS];
+static char abk_target_main_comm[ABK_TARGET_UID_SLOTS][TASK_COMM_LEN];
+static char abk_target_main_cmd[ABK_TARGET_UID_SLOTS][64];
+
+void susfs_abk_note_target_main(uid_t uid, pid_t pid, pid_t ppid,
+				const char *comm)
+{
+	unsigned int idx;
+	char pkg[ABK_ISO_PKG_MAX];
+
+	if (uid < ABK_TARGET_UID_FIRST ||
+	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS || pid <= 0)
+		return;
+	idx = uid - ABK_TARGET_UID_FIRST;
+	WRITE_ONCE(abk_target_main_pid[idx], pid);
+	WRITE_ONCE(abk_target_main_ppid[idx], ppid);
+	if (comm)
+		strscpy(abk_target_main_comm[idx], comm, TASK_COMM_LEN);
+	if (abk_iso_current_pkg(pkg, sizeof(pkg)))
+		strscpy(abk_target_main_cmd[idx], pkg, sizeof(abk_target_main_cmd[idx]));
+}
+
+pid_t susfs_abk_target_main_pid(uid_t uid)
+{
+	if (uid < ABK_TARGET_UID_FIRST ||
+	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
+		return 0;
+	return READ_ONCE(abk_target_main_pid[uid - ABK_TARGET_UID_FIRST]);
+}
+
+pid_t susfs_abk_target_main_ppid(uid_t uid)
+{
+	if (uid < ABK_TARGET_UID_FIRST ||
+	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
+		return 0;
+	return READ_ONCE(abk_target_main_ppid[uid - ABK_TARGET_UID_FIRST]);
+}
+
+const char *susfs_abk_target_main_comm(uid_t uid)
+{
+	if (uid < ABK_TARGET_UID_FIRST ||
+	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
+		return NULL;
+	return abk_target_main_comm[uid - ABK_TARGET_UID_FIRST];
+}
+
+const char *susfs_abk_target_main_cmd(uid_t uid)
+{
+	if (uid < ABK_TARGET_UID_FIRST ||
+	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
+		return NULL;
+	return abk_target_main_cmd[uid - ABK_TARGET_UID_FIRST];
+}
 '''.replace("ASILATED", "ISOLATED")
 
 
@@ -191,6 +252,7 @@ def main():
 
     # Headers needed by the package-map / argv helper.
     includes = (
+        "#include <linux/sched.h>\n"
         "#include <linux/sched/mm.h>\n"
         "#include <linux/sched/task.h>\n"
         "#include <linux/cred.h>\n"
@@ -199,6 +261,7 @@ def main():
         "#include <linux/uaccess.h>\n"
         "#include <linux/list.h>\n"
         "#include <linux/rcupdate.h>\n"
+        "#include <linux/string.h>\n"
         "#include <linux/uidgid.h>\n"
     )
     first_include = src.find("#include <linux/")
@@ -237,6 +300,17 @@ def main():
         sys.exit(2)
     if "susfs_abk_effective_caller_uid" not in hdr:
         hdr = hdr.replace(HDR_ANCHOR, HDR_ANCHOR + "uid_t susfs_abk_effective_caller_uid(uid_t caller); /* ABK " + MARKER + " */\n", 1)
+    if "susfs_abk_note_target_main" not in hdr:
+        hdr = hdr.replace(
+            "uid_t susfs_abk_effective_caller_uid(uid_t caller); /* ABK " + MARKER + " */\n",
+            "uid_t susfs_abk_effective_caller_uid(uid_t caller); /* ABK " + MARKER + " */\n"
+            "void susfs_abk_note_target_main(uid_t uid, pid_t pid, pid_t ppid, const char *comm); /* ABK " + MARKER + " */\n"
+            "pid_t susfs_abk_target_main_pid(uid_t uid); /* ABK " + MARKER + " */\n"
+            "pid_t susfs_abk_target_main_ppid(uid_t uid); /* ABK " + MARKER + " */\n"
+            "const char *susfs_abk_target_main_comm(uid_t uid); /* ABK " + MARKER + " */\n"
+            "const char *susfs_abk_target_main_cmd(uid_t uid); /* ABK " + MARKER + " */\n",
+            1
+        )
 
     save(src_path, src)
     save(hdr_path, hdr)

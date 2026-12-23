@@ -6882,8 +6882,11 @@ jobs:
             && grep -q 'abk_iso_pkg_upsert' "$SRC" \
             && grep -q 'mode == 5' "$SRC" \
             && grep -q 'susfs_abk_effective_caller_uid' "$SYS" \
-            && grep -q 'susfs_abk_effective_caller_uid' "$HDR"; then
-            echo "[ABK] isolated target mapping verified (mode-5 target package table + effective caller for UID/path hiding)"
+            && grep -q 'susfs_abk_effective_caller_uid' "$HDR" \
+            && grep -q 'susfs_abk_note_target_main' "$SRC" \
+            && grep -q 'susfs_abk_target_main_pid' "$SRC" \
+            && grep -q 'susfs_abk_target_main_pid' "$HDR"; then
+            echo "[ABK] isolated target mapping verified (mode-5 target package table + effective caller + target-main identity snapshot)"
           else
             echo "::error::ABK isolated target mapping verification FAILED"
             exit 1
@@ -6907,8 +6910,10 @@ jobs:
           BINDER="$KERNEL_ROOT/common/drivers/android/binder.c"
           [ -f "$BINDER" ] || BINDER="$KERNEL_ROOT/drivers/android/binder.c"
           if grep -q 'ABK_ISOLATED_BINDER' "$BINDER" \
-            && grep -q 'susfs_abk_effective_caller_uid' "$BINDER"; then
-            echo "[ABK] isolated Binder call-chain mapping verified (sender_euid follows target app)"
+            && grep -q 'susfs_abk_effective_caller_uid' "$BINDER" \
+            && grep -q 'susfs_abk_note_target_main' "$BINDER" \
+            && grep -q 'susfs_abk_target_main_pid' "$BINDER"; then
+            echo "[ABK] isolated Binder call-chain mapping verified (sender_euid/sender_pid + target-main snapshot)"
           else
             echo "::error::ABK isolated Binder call-chain mapping verification FAILED"
             exit 1
@@ -6934,11 +6939,15 @@ jobs:
           SYS="$KERNEL_ROOT/common/kernel/sys.c"
           if grep -q 'ABK_ISOLATED_VIEW' "$PROC" \
             && grep -q 'abk_status_uid' "$PROC" \
+            && grep -q 'abk_status_pid' "$PROC" \
             && grep -q 'ABK_ISOLATED_VIEW' "$BASE" \
             && grep -q 'abk_iso_proc_fix_owner' "$BASE" \
+            && grep -q 'susfs_abk_target_main_cmd' "$BASE" \
             && grep -q 'ABK_ISOLATED_VIEW' "$SYS" \
-            && grep -q 'abk_identity_uid' "$SYS"; then
-            echo "[ABK] isolated /proc status, proc metadata and UID-syscall view mapping verified (target UID/GID; system/root keep real)"
+            && grep -q 'abk_identity_uid' "$SYS" \
+            && grep -q 'abk_identity_pid' "$SYS" \
+            && grep -q 'abk_identity_ppid' "$SYS"; then
+            echo "[ABK] isolated proc status/stat owner, PID/PPID/comm/cmdline and UID/GID syscall view mapping verified (system/root keep real)"
           else
             echo "::error::ABK isolated view mapping verification FAILED"
             exit 1

@@ -69,6 +69,26 @@ static kgid_t abk_status_gid(struct task_struct *task, kgid_t orig)
 		return orig;
 	return KGIDT_INIT(target);
 }
+
+static bool abk_status_pid(struct task_struct *task, pid_t *pid,
+			   pid_t *tgid, pid_t *ppid)
+{
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	uid_t task_uid = __kuid_val(task_uid(task));
+	pid_t main_pid;
+
+	if (target < 10000)
+		return false;
+	if (task_uid < 90000 || task_uid > 99999)
+		return false;
+	main_pid = susfs_abk_target_main_pid(target);
+	if (!main_pid)
+		return false;
+	*pid = main_pid;
+	*tgid = main_pid;
+	*ppid = susfs_abk_target_main_ppid(target);
+	return true;
+}
 #endif
 
 '''
@@ -90,6 +110,90 @@ PROC_REPLACEMENTS = (
      "from_kgid_munged(user_ns, abk_status_gid(p, cred->sgid))"),
     ("from_kgid_munged(user_ns, cred->fsgid)",
      "from_kgid_munged(user_ns, abk_status_gid(p, cred->fsgid))"),
+)
+
+PROC_NAME_ANCHOR = (
+    "void proc_task_name(struct seq_file *m, struct task_struct *p, bool escape)\n"
+    "{\n"
+    "\tchar tcomm[64];\n"
+)
+PROC_NAME_NEW = (
+    "void proc_task_name(struct seq_file *m, struct task_struct *p, bool escape)\n"
+    "{\n"
+    "\tchar tcomm[64];\n"
+    "\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\t{\n"
+    "\t\tuid_t target = susfs_abk_effective_caller_uid(current_uid().val);\n"
+    "\t\tuid_t task_uid = __kuid_val(task_uid(p));\n"
+    "\t\tif (target >= 10000 && task_uid >= 90000 && task_uid <= 99999) {\n"
+    "\t\t\tconst char *abk_comm = susfs_abk_target_main_comm(target);\n"
+    "\t\t\tif (abk_comm && abk_comm[0]) {\n"
+    "\t\t\t\tif (escape)\n"
+    "\t\t\t\t\tseq_escape_str(m, abk_comm,\n"
+    "\t\t\t\t\t\tESCAPE_SPACE | ESCAPE_SPECIAL, \"\\n\\\\\");\n"
+    "\t\t\t\telse\n"
+    "\t\t\t\t\tseq_printf(m, \"%.64s\", abk_comm);\n"
+    "\t\t\t\treturn;\n"
+    "\t\t\t}\n"
+    "\t\t}\n"
+    "\t}\n"
+    "#endif\n"
+)
+
+PROC_TASK_ANCHOR = (
+    "static inline void task_state(struct seq_file *m, struct pid_namespace *ns,\n"
+    "\t\t\t\tstruct pid *pid, struct task_struct *p)\n"
+)
+PROC_TASK_HELPER_ANCHOR = (
+    "\tpid_t ppid, tpid = 0, tgid, ngid;\n"
+)
+PROC_TASK_HELPER_NEW = (
+    "\tpid_t ppid, tpid = 0, tgid, ngid, abk_pid;\n"
+)
+PROC_TASK_CRED_ANCHOR = "\tcred = get_task_cred(p);\n"
+PROC_TASK_CRED_NEW = (
+    "\tcred = get_task_cred(p);\n"
+    "\tabk_pid = pid_nr_ns(pid, ns);\n"
+    "\tabk_status_pid(p, &abk_pid, &tgid, &ppid);\n"
+)
+PROC_TASK_PID_OLD = "\tseq_put_decimal_ull(m, \"\\nPid:\\t\", pid_nr_ns(pid, ns));\n"
+PROC_TASK_PID_NEW = "\tseq_put_decimal_ull(m, \"\\nPid:\\t\", abk_pid);\n"
+
+PROC_STAT_VAR_OLD = "\tpid_t ppid = 0, pgid = -1, sid = -1;\n"
+PROC_STAT_VAR_NEW = "\tpid_t ppid = 0, pgid = -1, sid = -1, abk_pid = 0, abk_tgid = 0;\n"
+PROC_STAT_PPID_OLD = "\t\tppid = task_tgid_nr_ns(task->real_parent, ns);\n"
+PROC_STAT_PPID_NEW = (
+    "\t\tppid = task_tgid_nr_ns(task->real_parent, ns);\n"
+    "\t\tabk_pid = pid_nr_ns(pid, ns);\n"
+    "\t\tabk_status_pid(task, &abk_pid, &abk_tgid, &ppid);\n"
+)
+PROC_STAT_PID_OLD = "\tseq_put_decimal_ull(m, \"\", pid_nr_ns(pid, ns));\n"
+PROC_STAT_PID_NEW = "\tseq_put_decimal_ull(m, \"\", abk_pid);\n"
+
+BASE_CMDLINE_ANCHOR = "\tret = get_task_cmdline(tsk, buf, count, pos);\n"
+BASE_CMDLINE_NEW = (
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\t{\n"
+    "\t\tuid_t abk_target = susfs_abk_effective_caller_uid(current_uid().val);\n"
+    "\t\tuid_t abk_task_uid = __kuid_val(task_uid(tsk));\n"
+    "\t\tif (abk_target >= 10000 && abk_task_uid >= 90000 &&\n"
+    "\t\t    abk_task_uid <= 99999) {\n"
+    "\t\t\tconst char *abk_cmd = susfs_abk_target_main_cmd(abk_target);\n"
+    "\t\t\tif (abk_cmd && abk_cmd[0]) {\n"
+    "\t\t\t\tsize_t abk_len = strlen(abk_cmd) + 1;\n"
+    "\t\t\t\tsize_t abk_left = *pos < abk_len ?\n"
+    "\t\t\t\t\tabk_len - (size_t)*pos : 0;\n"
+    "\t\t\t\tsize_t abk_n = min(count, abk_left);\n"
+    "\t\t\t\tif (abk_n && copy_to_user(buf, abk_cmd + *pos, abk_n))\n"
+    "\t\t\t\t\treturn -EFAULT;\n"
+    "\t\t\t\t*pos += abk_n;\n"
+    "\t\t\t\treturn abk_n;\n"
+    "\t\t\t}\n"
+    "\t\t}\n"
+    "\t}\n"
+    "#endif\n"
+    "\tret = get_task_cmdline(tsk, buf, count, pos);\n"
 )
 
 BASE_INCLUDE_ANCHOR = "#include <linux/sched/mm.h>\n"
@@ -181,6 +285,49 @@ static gid_t abk_identity_gid(gid_t orig)
 
 	return mapped != self ? (gid_t)mapped : orig;
 }
+
+static pid_t abk_identity_pid(void)
+{
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	pid_t target_pid;
+
+	if (target >= 10000) {
+		target_pid = susfs_abk_target_main_pid(target);
+		if (target_pid > 0)
+			return target_pid;
+	}
+	return task_tgid_vnr(current);
+}
+
+static pid_t abk_identity_tid(void)
+{
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	pid_t target_pid;
+
+	if (target >= 10000) {
+		target_pid = susfs_abk_target_main_pid(target);
+		if (target_pid > 0)
+			return target_pid;
+	}
+	return task_pid_vnr(current);
+}
+
+static pid_t abk_identity_ppid(void)
+{
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	pid_t target_ppid;
+	int pid;
+
+	if (target >= 10000) {
+		target_ppid = susfs_abk_target_main_ppid(target);
+		if (target_ppid > 0)
+			return target_ppid;
+	}
+	rcu_read_lock();
+	pid = task_tgid_vnr(rcu_dereference(current->real_parent));
+	rcu_read_unlock();
+	return pid;
+}
 #endif
 
 '''
@@ -206,6 +353,36 @@ SYS_REPLACEMENTS = (
      "return abk_identity_gid(from_kgid_munged(current_user_ns(), current_gid()));"),
     ("return from_kgid_munged(current_user_ns(), current_egid());",
      "return abk_identity_gid(from_kgid_munged(current_user_ns(), current_egid()));"),
+    ("SYSCALL_DEFINE0(getpid)\n"
+     "{\n"
+     "\treturn task_tgid_vnr(current);\n"
+     "}\n",
+     "SYSCALL_DEFINE0(getpid)\n"
+     "{\n"
+     "\treturn abk_identity_pid();\n"
+     "}\n"),
+    ("SYSCALL_DEFINE0(gettid)\n"
+     "{\n"
+     "\treturn task_pid_vnr(current);\n"
+     "}\n",
+     "SYSCALL_DEFINE0(gettid)\n"
+     "{\n"
+     "\treturn abk_identity_tid();\n"
+     "}\n"),
+    ("SYSCALL_DEFINE0(getppid)\n"
+     "{\n"
+     "\tint pid;\n"
+     "\n"
+     "\trcu_read_lock();\n"
+     "\tpid = task_tgid_vnr(rcu_dereference(current->real_parent));\n"
+     "\trcu_read_unlock();\n"
+     "\n"
+     "\treturn pid;\n"
+     "}\n",
+     "SYSCALL_DEFINE0(getppid)\n"
+     "{\n"
+     "\treturn abk_identity_ppid();\n"
+     "}\n"),
 )
 
 
@@ -240,10 +417,14 @@ def patch_base(path):
     if text.count(BASE_TASK_OLD) != 1:
         die("proc_task_getattr anchor matched %d times in %s"
             % (text.count(BASE_TASK_OLD), path))
+    if text.count(BASE_CMDLINE_ANCHOR) != 1:
+        die("cmdline anchor matched %d times in %s"
+            % (text.count(BASE_CMDLINE_ANCHOR), path))
     text = text.replace(BASE_INCLUDE_ANCHOR, BASE_INCLUDE_ADD, 1)
     text = text.replace(BASE_HELPER_ANCHOR, BASE_HELPER + BASE_HELPER_ANCHOR, 1)
     text = text.replace(BASE_PID_OLD, BASE_PID_NEW, 1)
     text = text.replace(BASE_TASK_OLD, BASE_TASK_NEW, 1)
+    text = text.replace(BASE_CMDLINE_ANCHOR, BASE_CMDLINE_NEW, 1)
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
     print("[patch] " + BASE_REL + " (per-reader proc inode owner view follows target UID/GID)")
@@ -268,9 +449,22 @@ def patch_proc(path):
             die("proc status field anchor matched %d times: %s"
                 % (text.count(old), old))
         text = text.replace(old, new, 1)
+    for name, old, new in (
+        ("proc_task_name", PROC_NAME_ANCHOR, PROC_NAME_NEW),
+        ("task pgid vars", PROC_TASK_HELPER_ANCHOR, PROC_TASK_HELPER_NEW),
+        ("task cred", PROC_TASK_CRED_ANCHOR, PROC_TASK_CRED_NEW),
+        ("task pid", PROC_TASK_PID_OLD, PROC_TASK_PID_NEW),
+        ("do_task_stat vars", PROC_STAT_VAR_OLD, PROC_STAT_VAR_NEW),
+        ("do_task_stat ppid", PROC_STAT_PPID_OLD, PROC_STAT_PPID_NEW),
+        ("do_task_stat pid", PROC_STAT_PID_OLD, PROC_STAT_PID_NEW),
+    ):
+        if text.count(old) != 1:
+            die("%s anchor matched %d times in %s"
+                % (name, text.count(old), path))
+        text = text.replace(old, new, 1)
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
-    print("[patch] " + PROC_REL + " (isolated self-status follows target UID/GID)")
+    print("[patch] " + PROC_REL + " (isolated status/stat PID, PPID, UID, GID and comm follow target)")
 
 
 def patch_sys(path):
