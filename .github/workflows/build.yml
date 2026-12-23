@@ -6888,6 +6888,31 @@ jobs:
             echo "::error::ABK isolated target mapping verification FAILED"
             exit 1
           fi
+      - name: 内核将 isolated 进程的 Binder 调用身份映射到目标包 (ABK)
+        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -uo pipefail
+
+          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_abk_isolated_binder.py"
+          if [ ! -f "$PATCHER" ]; then
+            echo "::error::ABK isolated Binder patcher not found: $PATCHER"
+            exit 1
+          fi
+          if ! python3 "$PATCHER" "$KERNEL_ROOT"; then
+            echo "::error::ABK isolated Binder patcher FAILED; isolated workers would still call system APIs with their own UID"
+            exit 1
+          fi
+
+          BINDER="$KERNEL_ROOT/common/drivers/android/binder.c"
+          [ -f "$BINDER" ] || BINDER="$KERNEL_ROOT/drivers/android/binder.c"
+          if grep -q 'ABK_ISOLATED_BINDER' "$BINDER" \
+            && grep -q 'susfs_abk_effective_caller_uid' "$BINDER"; then
+            echo "[ABK] isolated Binder call-chain mapping verified (sender_euid follows target app)"
+          else
+            echo "::error::ABK isolated Binder call-chain mapping verification FAILED"
+            exit 1
+          fi
       - name: 挂载视角按 target uid 生效 (ABK)
         if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
         working-directory: ${{ env.KERNEL_ROOT }}
