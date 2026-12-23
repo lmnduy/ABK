@@ -25,6 +25,7 @@ import sys
 MARKER = "ABK_ISOLATED_VIEW"
 PROC_REL = os.path.join("fs", "proc", "array.c")
 BASE_REL = os.path.join("fs", "proc", "base.c")
+GROUPS_REL = os.path.join("kernel", "groups.c")
 SYS_REL = os.path.join("kernel", "sys.c")
 
 PROC_INCLUDE_ANCHOR = "#include <linux/sched/mm.h>\n"
@@ -89,6 +90,48 @@ static bool abk_status_pid(struct task_struct *task, pid_t *pid,
 	*ppid = susfs_abk_target_main_ppid(target);
 	return true;
 }
+
+static const struct cred *abk_status_cred(struct task_struct *task,
+					  const struct cred *orig)
+{
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	uid_t task_uid = __kuid_val(task_uid(task));
+	const struct cred *tcred;
+
+	if (target < 10000 || task_uid < 90000 || task_uid > 99999)
+		return orig;
+	tcred = susfs_abk_target_main_cred(target);
+	return tcred ? tcred : orig;
+}
+
+static const struct group_info *abk_status_groups(struct task_struct *task,
+						  const struct cred *orig)
+{
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	uid_t task_uid = __kuid_val(task_uid(task));
+	const struct cred *tcred;
+
+	if (target < 10000 || task_uid < 90000 || task_uid > 99999)
+		return orig->group_info;
+	tcred = susfs_abk_target_main_cred(target);
+	return (tcred && tcred->group_info) ? tcred->group_info : orig->group_info;
+}
+
+static bool abk_status_seccomp(struct task_struct *task, u32 *mode,
+			       int *filters, u32 *no_new_privs)
+{
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	uid_t task_uid = __kuid_val(task_uid(task));
+
+	if (target < 10000 || task_uid < 90000 || task_uid > 99999)
+		return false;
+	if (!susfs_abk_target_main_pid(target))
+		return false;
+	*mode = susfs_abk_target_seccomp_mode(target);
+	*filters = susfs_abk_target_seccomp_filters(target);
+	*no_new_privs = susfs_abk_target_no_new_privs(target);
+	return true;
+}
 #endif
 
 '''
@@ -110,6 +153,40 @@ PROC_REPLACEMENTS = (
      "from_kgid_munged(user_ns, abk_status_gid(p, cred->sgid))"),
     ("from_kgid_munged(user_ns, cred->fsgid)",
      "from_kgid_munged(user_ns, abk_status_gid(p, cred->fsgid))"),
+)
+
+PROC_GROUPS_OLD = "\tgroup_info = cred->group_info;\n"
+PROC_GROUPS_NEW = "\tgroup_info = (struct group_info *)abk_status_groups(p, cred);\n"
+PROC_CAP_OLD = "\tcred = __task_cred(p);\n"
+PROC_CAP_NEW = "\tcred = abk_status_cred(p, __task_cred(p));\n"
+PROC_SECCOMP_OLD = (
+    "\tseq_put_decimal_ull(m, \"NoNewPrivs:\\t\", task_no_new_privs(p));\n"
+    "#ifdef CONFIG_SECCOMP\n"
+    "\tseq_put_decimal_ull(m, \"\\nSeccomp:\\t\", p->seccomp.mode);\n"
+    "#ifdef CONFIG_SECCOMP_FILTER\n"
+    "\tseq_put_decimal_ull(m, \"\\nSeccomp_filters:\\t\",\n"
+    "\t\t\t    atomic_read(&p->seccomp.filter_count));\n"
+    "#endif\n"
+    "#endif\n"
+)
+PROC_SECCOMP_NEW = (
+    "\t{\n"
+    "\t\tu32 abk_mode = 0, abk_nnp = 0;\n"
+    "\t\tint abk_filters = 0;\n"
+    "\t\tbool abk_fake = abk_status_seccomp(p, &abk_mode, &abk_filters,\n"
+    "\t\t\t\t\t\t   &abk_nnp);\n"
+    "\t\tseq_put_decimal_ull(m, \"NoNewPrivs:\\t\",\n"
+    "\t\t\t\t    abk_fake ? abk_nnp : task_no_new_privs(p));\n"
+    "#ifdef CONFIG_SECCOMP\n"
+    "\t\tseq_put_decimal_ull(m, \"\\nSeccomp:\\t\",\n"
+    "\t\t\t\t    abk_fake ? abk_mode : p->seccomp.mode);\n"
+    "#ifdef CONFIG_SECCOMP_FILTER\n"
+    "\t\tseq_put_decimal_ull(m, \"\\nSeccomp_filters:\\t\",\n"
+    "\t\t\t\t    abk_fake ? abk_filters :\n"
+    "\t\t\t\t    atomic_read(&p->seccomp.filter_count));\n"
+    "#endif\n"
+    "#endif\n"
+    "\t}\n"
 )
 
 PROC_NAME_ANCHOR = (
@@ -171,6 +248,78 @@ PROC_STAT_PPID_NEW = (
 PROC_STAT_PID_OLD = "\tseq_put_decimal_ull(m, \"\", pid_nr_ns(pid, ns));\n"
 PROC_STAT_PID_NEW = "\tseq_put_decimal_ull(m, \"\", abk_pid);\n"
 
+BASE_READDIR_OLD = (
+    "\t\tif (!has_pid_permissions(fs_info, iter.task, HIDEPID_INVISIBLE))\n"
+    "\t\t\tcontinue;\n"
+)
+BASE_READDIR_NEW = (
+    BASE_READDIR_OLD
+    + "\t\tif (abk_hide_isolated_task(iter.task))\n"
+    + "\t\t\tcontinue;\n"
+)
+
+BASE_ATTR_OLD = (
+    "\tlength = security_getprocattr(task, PROC_I(inode)->op.lsm,\n"
+    "\t\t\t\t      file->f_path.dentry->d_name.name,\n"
+    "\t\t\t\t      &p);\n"
+)
+BASE_ATTR_NEW = (
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\t{\n"
+    "\t\tu32 abk_secid = abk_iso_proc_attr_secid(task);\n"
+    "\t\tif (abk_secid &&\n"
+    "\t\t    !strcmp(file->f_path.dentry->d_name.name, \"current\")) {\n"
+    "\t\t\tchar *abk_ctx = NULL;\n"
+    "\t\t\tu32 abk_len = 0;\n"
+    "\t\t\tssize_t abk_ret;\n"
+    "\n"
+    "\t\t\tif (security_secid_to_secctx(abk_secid, &abk_ctx,\n"
+    "\t\t\t\t\t\t      &abk_len)) {\n"
+    "\t\t\t\tput_task_struct(task);\n"
+    "\t\t\t\treturn -ENOMEM;\n"
+    "\t\t\t}\n"
+    "\t\t\tabk_ret = abk_len ?\n"
+    "\t\t\t\tsimple_read_from_buffer(buf, count, ppos, abk_ctx,\n"
+    "\t\t\t\t\t\t\t abk_len) : 0;\n"
+    "\t\t\tsecurity_release_secctx(abk_ctx, abk_len);\n"
+    "\t\t\tput_task_struct(task);\n"
+    "\t\t\treturn abk_ret;\n"
+    "\t\t}\n"
+    "\t}\n"
+    "#endif\n"
+    + BASE_ATTR_OLD
+)
+
+GROUPS_INCLUDE_ANCHOR = "#include <linux/cred.h>\n"
+GROUPS_INCLUDE_ADD = (
+    GROUPS_INCLUDE_ANCHOR
+    + "#ifdef CONFIG_KSU_SUSFS\n"
+    + "#include <linux/susfs.h> /* ABK " + MARKER + " */\n"
+    + "#include <linux/uidgid.h> /* ABK " + MARKER + " */\n"
+    + "#endif\n"
+)
+GROUPS_GET_OLD = (
+    "SYSCALL_DEFINE2(getgroups, int, gidsetsize, gid_t __user *, grouplist)\n"
+    "{\n"
+    "\tconst struct cred *cred = current_cred();\n"
+)
+GROUPS_GET_NEW = (
+    "SYSCALL_DEFINE2(getgroups, int, gidsetsize, gid_t __user *, grouplist)\n"
+    "{\n"
+    "\tconst struct cred *cred = current_cred();\n"
+    "#ifdef CONFIG_KSU_SUSFS\n"
+    "\t{\n"
+    "\t\tuid_t abk_target = susfs_abk_effective_caller_uid(current_uid().val);\n"
+    "\t\tif (abk_target >= 10000) {\n"
+    "\t\t\tconst struct cred *abk_cred =\n"
+    "\t\t\t\tsusfs_abk_target_main_cred(abk_target);\n"
+    "\t\t\tif (abk_cred)\n"
+    "\t\t\t\tcred = abk_cred;\n"
+    "\t\t}\n"
+    "\t}\n"
+    "#endif\n"
+)
+
 BASE_CMDLINE_ANCHOR = "\tret = get_task_cmdline(tsk, buf, count, pos);\n"
 BASE_CMDLINE_NEW = (
     "#ifdef CONFIG_KSU_SUSFS\n"
@@ -226,6 +375,26 @@ static void abk_iso_proc_fix_owner(struct kstat *stat)
 		return;
 	stat->uid = KUIDT_INIT(target);
 	stat->gid = KGIDT_INIT(target);
+}
+
+static bool abk_hide_isolated_task(struct task_struct *task)
+{
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	uid_t task_uid = __kuid_val(task_uid(task));
+
+	if (target < 10000)
+		return false;
+	return task_uid >= 90000 && task_uid <= 99999;
+}
+
+static u32 abk_iso_proc_attr_secid(struct task_struct *task)
+{
+	uid_t target = susfs_abk_effective_caller_uid(current_uid().val);
+	uid_t task_uid = __kuid_val(task_uid(task));
+
+	if (target < 10000 || task_uid < 90000 || task_uid > 99999)
+		return 0;
+	return susfs_abk_target_main_secid(target);
 }
 #endif
 
@@ -420,11 +589,19 @@ def patch_base(path):
     if text.count(BASE_CMDLINE_ANCHOR) != 1:
         die("cmdline anchor matched %d times in %s"
             % (text.count(BASE_CMDLINE_ANCHOR), path))
+    if text.count(BASE_READDIR_OLD) != 1:
+        die("proc readdir anchor matched %d times in %s"
+            % (text.count(BASE_READDIR_OLD), path))
+    if text.count(BASE_ATTR_OLD) != 1:
+        die("attr read anchor matched %d times in %s"
+            % (text.count(BASE_ATTR_OLD), path))
     text = text.replace(BASE_INCLUDE_ANCHOR, BASE_INCLUDE_ADD, 1)
     text = text.replace(BASE_HELPER_ANCHOR, BASE_HELPER + BASE_HELPER_ANCHOR, 1)
     text = text.replace(BASE_PID_OLD, BASE_PID_NEW, 1)
     text = text.replace(BASE_TASK_OLD, BASE_TASK_NEW, 1)
     text = text.replace(BASE_CMDLINE_ANCHOR, BASE_CMDLINE_NEW, 1)
+    text = text.replace(BASE_READDIR_OLD, BASE_READDIR_NEW, 1)
+    text = text.replace(BASE_ATTR_OLD, BASE_ATTR_NEW, 1)
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
     print("[patch] " + BASE_REL + " (per-reader proc inode owner view follows target UID/GID)")
@@ -454,6 +631,9 @@ def patch_proc(path):
         ("task pgid vars", PROC_TASK_HELPER_ANCHOR, PROC_TASK_HELPER_NEW),
         ("task cred", PROC_TASK_CRED_ANCHOR, PROC_TASK_CRED_NEW),
         ("task pid", PROC_TASK_PID_OLD, PROC_TASK_PID_NEW),
+        ("task cap", PROC_CAP_OLD, PROC_CAP_NEW),
+        ("task groups", PROC_GROUPS_OLD, PROC_GROUPS_NEW),
+        ("task seccomp", PROC_SECCOMP_OLD, PROC_SECCOMP_NEW),
         ("do_task_stat vars", PROC_STAT_VAR_OLD, PROC_STAT_VAR_NEW),
         ("do_task_stat ppid", PROC_STAT_PPID_OLD, PROC_STAT_PPID_NEW),
         ("do_task_stat pid", PROC_STAT_PID_OLD, PROC_STAT_PID_NEW),
@@ -465,6 +645,25 @@ def patch_proc(path):
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
     print("[patch] " + PROC_REL + " (isolated status/stat PID, PPID, UID, GID and comm follow target)")
+
+
+def patch_groups(path):
+    with open(path, "r", encoding="utf-8", newline="") as fh:
+        text = fh.read()
+    if MARKER in text:
+        print("[skip] " + GROUPS_REL + " (already patched)")
+        return
+    if text.count(GROUPS_INCLUDE_ANCHOR) != 1:
+        die("groups include anchor matched %d times in %s"
+            % (text.count(GROUPS_INCLUDE_ANCHOR), path))
+    if text.count(GROUPS_GET_OLD) != 1:
+        die("getgroups cred anchor matched %d times in %s"
+            % (text.count(GROUPS_GET_OLD), path))
+    text = text.replace(GROUPS_INCLUDE_ANCHOR, GROUPS_INCLUDE_ADD, 1)
+    text = text.replace(GROUPS_GET_OLD, GROUPS_GET_NEW, 1)
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(text)
+    print("[patch] " + GROUPS_REL + " (getgroups follows target main supplementary groups)")
 
 
 def patch_sys(path):
@@ -498,6 +697,7 @@ def main():
     root = sys.argv[1]
     patch_proc(resolve(root, PROC_REL))
     patch_base(resolve(root, BASE_REL))
+    patch_groups(resolve(root, GROUPS_REL))
     patch_sys(resolve(root, SYS_REL))
     return 0
 

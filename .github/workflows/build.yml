@@ -6885,8 +6885,12 @@ jobs:
             && grep -q 'susfs_abk_effective_caller_uid' "$HDR" \
             && grep -q 'susfs_abk_note_target_main' "$SRC" \
             && grep -q 'susfs_abk_target_main_pid' "$SRC" \
-            && grep -q 'susfs_abk_target_main_pid' "$HDR"; then
-            echo "[ABK] isolated target mapping verified (mode-5 target package table + effective caller + target-main identity snapshot)"
+            && grep -q 'susfs_abk_target_main_pid' "$HDR" \
+            && grep -q 'susfs_abk_target_main_cred' "$SRC" \
+            && grep -q 'susfs_abk_target_main_secid' "$SRC" \
+            && grep -q 'susfs_abk_target_seccomp_mode' "$SRC" \
+            && grep -q 'susfs_abk_target_main_cred' "$HDR"; then
+            echo "[ABK] isolated target mapping verified (mode-5 target package table + effective caller + target-main identity/cred/seccomp snapshot)"
           else
             echo "::error::ABK isolated target mapping verification FAILED"
             exit 1
@@ -6936,18 +6940,25 @@ jobs:
 
           PROC="$KERNEL_ROOT/common/fs/proc/array.c"
           BASE="$KERNEL_ROOT/common/fs/proc/base.c"
+          GROUPS="$KERNEL_ROOT/common/kernel/groups.c"
           SYS="$KERNEL_ROOT/common/kernel/sys.c"
           if grep -q 'ABK_ISOLATED_VIEW' "$PROC" \
             && grep -q 'abk_status_uid' "$PROC" \
             && grep -q 'abk_status_pid' "$PROC" \
+            && grep -q 'abk_status_cred' "$PROC" \
+            && grep -q 'abk_status_seccomp' "$PROC" \
             && grep -q 'ABK_ISOLATED_VIEW' "$BASE" \
             && grep -q 'abk_iso_proc_fix_owner' "$BASE" \
+            && grep -q 'abk_hide_isolated_task' "$BASE" \
+            && grep -q 'abk_iso_proc_attr_secid' "$BASE" \
             && grep -q 'susfs_abk_target_main_cmd' "$BASE" \
+            && grep -q 'ABK_ISOLATED_VIEW' "$GROUPS" \
+            && grep -q 'susfs_abk_target_main_cred' "$GROUPS" \
             && grep -q 'ABK_ISOLATED_VIEW' "$SYS" \
             && grep -q 'abk_identity_uid' "$SYS" \
             && grep -q 'abk_identity_pid' "$SYS" \
             && grep -q 'abk_identity_ppid' "$SYS"; then
-            echo "[ABK] isolated proc status/stat owner, PID/PPID/comm/cmdline and UID/GID syscall view mapping verified (system/root keep real)"
+            echo "[ABK] isolated proc status/stat/readdir owner, PID/PPID/comm/cmdline, groups/caps/seccomp/SELinux and UID/GID syscall view mapping verified (system/root keep real)"
           else
             echo "::error::ABK isolated view mapping verification FAILED"
             exit 1
