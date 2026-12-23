@@ -37,8 +37,8 @@ PROC_INCLUDE_ADD = (
 )
 
 PROC_HELPER_ANCHOR = (
-    "int proc_pid_status(struct seq_file *m, struct pid_namespace *ns,\n"
-    "\t\t\tstruct pid *pid, struct task_struct *task)\n"
+    "static inline void task_state(struct seq_file *m, struct pid_namespace *ns,\n"
+    "\t\t\t\tstruct pid *pid, struct task_struct *p)\n"
 )
 PROC_HELPER = r'''#ifdef CONFIG_KSU_SUSFS
 /* ABK_ISOLATED_VIEW_ABK: an app reader (the target main process or one of its
