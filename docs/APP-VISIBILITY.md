@@ -217,6 +217,12 @@ isolated worker 生效：检测软件主进程与它的 isolated worker 调用�
 进程，`Process.isIsolated()`、`bindIsolatedService()`、keystore/TEE 身份与线程 ID 都是
 真实值。系统服务（uid < 10000）与 root/KSU allowlist app 的视图不参与映射，保持原样。
 
+设计边界：worker 自己的 `getuid()`/`Process.isIsolated()` 仍是 isolated UID，而
+system_server 侧看到的 sender UID 是 target UID；两者不能同时伪装成 target，因为
+`Process.isIsolated()` 本身就读取 getuid。若检测器专门比较“自身 getuid”和“系统服务侧
+caller UID”，这仍是理论侧信道；正确的后续方向是让 HMA 在用户态策略判定时把 isolated
+caller 解析为 owner app，而不是在内核改 getuid/gettid。
+
 ## 内核参数
 
 `CONFIG_USER_NS=y` + `CONFIG_NAMESPACES=y`：容器与部分 root 工具需要。
@@ -390,5 +396,6 @@ isolated worker 生效：检测软件主进程与它的 isolated worker 调用�
   只在接收者为 system_server、发送者为 mode-5 表中的 target app 的 isolated worker、
   且 target 不是 KSU allowlist/root app 时，才改 sender_euid/sender_pid；worker 自身
   与其它 Binder 目标全部保持真实。系统服务/root app 视图不变。
-- **构建**：分支 `dev`，提交 `<pending>`，kernel-custom run `<pending>`。
+- **构建**：分支 `dev`，提交 `c81757c`，kernel-custom run `51509634767`
+  （BakaSU / android14 / 6.1.138 / 2025-06 / r11）。
 - **验证**：待用户刷入后复测 Duck/Maple/WeChat/春秋。
