@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""ABK: keep the isolated-worker call chain visible to system APIs.
+"""ABK: keep the isolated-worker -> target-app call chain for system APIs.
 
 Isolated/app-zygote workers have UID 90000-99999.  HMA's per-target
-PackageManager/ActivityManager/Settings hooks are keyed by the target app's
-normal UID, so a worker that queries a system API is not seen as the app it
-belongs to.  ABK's kernel already maps those worker UIDs back to the target
-for SUSFS per-target file/UID policy (patch_abk_isolated_target.py).  This
-patch applies the same mapping to Binder's sender_euid, which is what
-system_server's Binder.getCallingUid() observes.  Thus the system API and the
-worker's own file view use the same target-app identity.
+PackageManager/ActivityManager/Settings hooks live in system_server and are
+keyed by the target app's normal UID, so a worker that queries a system API is
+not seen as the app it belongs to.  This patch translates only the Binder
+sender identity that system_server observes: sender_euid is the target app's
+UID and sender_pid is the target app's main-process PID.  The worker's own
+UID/GID/PID, /proc entries and SELinux domain are not changed, so
+Process.isIsolated() and isolated-service binding keep working.
 
-Only sender_euid is translated, and only when the sender is an isolated worker
-with a mode-5 target-package mapping.  Ordinary apps, system/root callers and
-system_server's own transactions keep their original UID.
+Scope:
+  * the transaction must be delivered to system_server (uid 1000, comm
+    "system_server");
+  * the sender must be an isolated worker of an explicitly configured HMA
+    target (mode-5 table), never a KSU-allowlisted/root app;
+  * transactions to the app's own Binder services, keystore2 or any other
+    process keep the worker's real uid/pid.
 
 Usage:
     patch_abk_isolated_binder.py <kernel_root>
@@ -29,6 +33,7 @@ INCLUDE_ADD = (
     + "#ifdef CONFIG_KSU_SUSFS\n"
     + "#include <linux/susfs.h> /* ABK " + MARKER + " */\n"
     + "#include <linux/uidgid.h> /* ABK " + MARKER + " */\n"
+    + "#include <linux/pid.h> /* ABK " + MARKER + " */\n"
     + "#endif\n"
 )
 
@@ -41,10 +46,15 @@ SENDER_PID_NEW = (
     SENDER_PID_OLD
     + "#ifdef CONFIG_KSU_SUSFS\n"
     + "\t\t\t{\n"
-    + "\t\t\t\tuid_t abk_sender_uid = __kuid_val(task_uid(sender));\n"
-    + "\t\t\t\tif (abk_sender_uid >= 90000 && abk_sender_uid <= 99999) {\n"
-    + "\t\t\t\t\tuid_t abk_target_uid = __kuid_val(t->sender_euid);\n"
-    + "\t\t\t\t\tpid_t abk_target_pid = susfs_abk_target_main_pid(abk_target_uid);\n"
+    + "\t\t\t\tuid_t abk_real = __kuid_val(task_uid(sender));\n"
+    + "\t\t\t\tif (abk_real >= 90000 && abk_real <= 99999 &&\n"
+    + "\t\t\t\t    proc->tsk &&\n"
+    + "\t\t\t\t    __kuid_val(task_uid(proc->tsk)) == 1000 &&\n"
+    + "\t\t\t\t    !strcmp(proc->tsk->group_leader->comm, \"system_server\")) {\n"
+    + "\t\t\t\t\tuid_t abk_target = __kuid_val(t->sender_euid);\n"
+    + "\t\t\t\t\tpid_t abk_target_pid = 0;\n"
+    + "\t\t\t\t\tif (susfs_abk_isolated_binder_target_ok(abk_target))\n"
+    + "\t\t\t\t\t\tabk_target_pid = susfs_abk_target_main_pid(abk_target);\n"
     + "\t\t\t\t\tif (abk_target_pid > 0)\n"
     + "\t\t\t\t\t\ttrd->sender_pid = abk_target_pid;\n"
     + "\t\t\t\t}\n"
@@ -54,30 +64,32 @@ SENDER_PID_NEW = (
 
 SENDER_OLD = "\tt->sender_euid = task_euid(proc->tsk);\n"
 SENDER_NEW = (
-    "\t/* ABK " + MARKER + ": preserve the isolated worker -> target-app call chain\n"
-    "\t * for system APIs.  Binder.getCallingUid() in system_server is sourced from\n"
-    "\t * this field, so HMA's per-target system-service hooks see the same UID as\n"
-    "\t * the worker's own per-target file view.  Only mapped isolated workers are\n"
-    "\t * changed; other callers keep their real credentials.\n"
+    "\t/* ABK " + MARKER + ": translate the isolated-worker -> target-app call\n"
+    "\t * chain only for transactions that are being delivered to system_server.\n"
+    "\t * The worker keeps its real uid/gid/pid and SELinux domain; this keeps\n"
+    "\t * Process.isIsolated() and isolated-service binding intact, and avoids\n"
+    "\t * changing Binder calls to the app's own services or to keystore2.\n"
     "\t */\n"
     "#ifdef CONFIG_KSU_SUSFS\n"
     "\t{\n"
     "\t\tuid_t abk_real = __kuid_val(task_uid(proc->tsk));\n"
-    "\t\tif (abk_real >= 10000 && abk_real < 20000 &&\n"
-    "\t\t    proc->pid == proc->tsk->tgid) {\n"
-    "\t\t\tpid_t abk_ppid = 0;\n"
-    "\t\t\trcu_read_lock();\n"
-    "\t\t\tabk_ppid = task_tgid_nr_ns(rcu_dereference(proc->tsk->real_parent),\n"
-    "\t\t\t\ttask_active_pid_ns(current));\n"
-    "\t\t\trcu_read_unlock();\n"
-    "\t\t\tsusfs_abk_note_target_main(abk_real, proc->pid, abk_ppid,\n"
-    "\t\t\t\tproc->tsk->comm);\n"
-    "\t\t}\n"
-    "\t}\n"
-    "\t{\n"
     "\t\tuid_t abk_sender = task_euid(proc->tsk).val;\n"
-    "\t\tabk_sender = susfs_abk_effective_caller_uid(abk_sender);\n"
-    "\t\tt->sender_euid = KUIDT_INIT(abk_sender);\n"
+    "\t\tif (abk_real >= 10000 && abk_real < 20000)\n"
+    "\t\t\tsusfs_abk_note_target_main(abk_real, proc->pid);\n"
+    "\t\tif (!reply && abk_real >= 90000 && abk_real <= 99999 &&\n"
+    "\t\t    target_proc->tsk &&\n"
+    "\t\t    __kuid_val(task_uid(target_proc->tsk)) == 1000 &&\n"
+    "\t\t    !strcmp(target_proc->tsk->group_leader->comm, \"system_server\")) {\n"
+    "\t\t\tuid_t abk_target = susfs_abk_effective_caller_uid(abk_sender);\n"
+    "\t\t\tif (abk_target != abk_sender &&\n"
+    "\t\t\t    susfs_abk_isolated_binder_target_ok(abk_target) &&\n"
+    "\t\t\t    susfs_abk_target_main_pid(abk_target) > 0)\n"
+    "\t\t\t\tt->sender_euid = KUIDT_INIT(abk_target);\n"
+    "\t\t\telse\n"
+    "\t\t\t\tt->sender_euid = task_euid(proc->tsk);\n"
+    "\t\t} else {\n"
+    "\t\t\tt->sender_euid = task_euid(proc->tsk);\n"
+    "\t\t}\n"
     "\t}\n"
     "#else\n"
     "\tt->sender_euid = task_euid(proc->tsk);\n"
@@ -127,18 +139,22 @@ def main():
 
     if text.count(MARKER) < 2:
         die("verification failed: marker missing in %s" % path)
-    if "susfs_abk_effective_caller_uid" not in text:
-        die("verification failed: effective caller lookup missing in %s" % path)
-    if "susfs_abk_note_target_main" not in text:
-        die("verification failed: target-main identity recording missing in %s" % path)
-    if "susfs_abk_target_main_pid" not in text:
-        die("verification failed: target-main PID mapping missing in %s" % path)
+    for token in (
+        "susfs_abk_effective_caller_uid",
+        "susfs_abk_note_target_main",
+        "susfs_abk_target_main_pid",
+        "susfs_abk_isolated_binder_target_ok",
+        "system_server",
+    ):
+        if token not in text:
+            die("verification failed: %s missing in %s" % (token, path))
 
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
 
-    print("[patch] " + SRC_REL + " (isolated-worker Binder sender UID follows "
-          "the target-app identity for system APIs)")
+    print("[patch] " + SRC_REL + " (isolated-worker Binder callers map to their "
+          "target app only when the receiver is system_server; other Binder "
+          "targets and the worker's own identity stay real)")
     return 0
 
 

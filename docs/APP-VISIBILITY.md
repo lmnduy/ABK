@@ -176,6 +176,47 @@ ABK 在 `fs/read_write.c::vfs_read()` 中，在 `rw_verify_area()` 之后、真�
 Custom ROM/SystemProperties 的 layout 检查使用 `pread64`，因此会看到干净结果；普通属性 API
 （`__system_property_get`、`Build`、reflection）不受影响。
 
+## 8. isolated 调用链：只改 Binder→system_server 的 sender 身份
+
+目标不是伪装 isolated worker 自身，而是让 HMA 的 system_server 侧 per-target hooks 对
+isolated worker 生效：检测软件主进程与它的 isolated worker 调用系统 API 时看到同一套隐藏
+结果，避免“自己 API 已隐藏 / 系统 API 放行”的时间差侧信道。
+
+实现（`patch_abk_isolated_target.py` + `patch_abk_isolated_binder.py`）：
+
+- mode-5 目标包→UID 表（HMA `targets.txt` 第一列）同时标记“已配置的 target UID”；
+- 仅当一笔 Binder 事务的接收者是 `system_server`（uid 1000、comm `system_server`），
+  发送者是 90000–99999 的 isolated worker，并且映射出的 target UID 在 mode-5 表中、
+  且不是 KernelSU allowlist/root app（`__ksu_is_allow_uid_for_current()`）时，
+  才把该事务的 `sender_euid` 改成 target UID、`sender_pid` 改成该 target 主进程 PID；
+- 主进程 PID 由普通 app 主进程（argv[0] 不带 `:`）发 Binder 时记录，使用时校验
+  task 仍存活且 uid 一致；不记录/不改写任何 `/proc` 字段；
+- 发往 app 自己的 Binder 服务、keystore2 和其他任何进程的事务保持真实 uid/pid；
+- isolated worker 自己的 `getuid/geteuid/getgid/...`、`getpid/gettid/getppid`、
+  `/proc/self/status`、`/proc/<pid>/stat`、`/proc/<pid>/attr/current`、groups/caps/seccomp、
+  `/proc` readdir、proc inode owner 一律不再伪装。
+
+为什么不能伪装 worker 自身（2026-12-23 `23ec35c` 的回归）：
+
+- Android 的 `Process.isIsolated()` 直接根据 `getuid()` 判断 90000–99999；把 worker
+  的 getuid 改成 target UID 后，Duck Detector 的 `IsolatedHelperProbeService.onBind()`
+  返回 null（其 fail-closed 门控为 `Process.isIsolated()`），isolated probe 无法绑定，
+  表现为检测卡住/打不开；WeChat 内嵌 Chromium 的 `ChildProcessServiceWrapper` 同样
+  依赖 `Process.isIsolated()`，支付扫码子进程受影响；Maple 的 isolatedProcessServices
+  路径同理；
+- 把 `gettid()` 映射成 target 主进程 PID 会让 isolated 进程内所有线程报告同一个 tid，
+  破坏 ART/Bionic/Binder 的线程身份假设；
+- 把 groups/caps/seccomp/SELinux context/`/proc` 的 PPID 等改成 target 主进程快照，
+  会让 Duck 的 `LsposedZygoteGroupAudit`、TEE grant domain（服务端用
+  `Process.myUid()` 回传 isolated uid）等自检失败；
+- 全局映射 Binder sender（含 app 自己服务与 keystore2）会改 app 内部协议/TEE 的
+  调用者身份；而且旧补丁没有对 KSU allowlist 的 root app 做门控。
+
+当前设计保留“调用链”：system_server 侧 HMA hooks 看到 target app UID/PID，系统 API
+的隐藏结果与 worker 自己的 app-side SUSFS/HMA 视图一致；但 worker 仍是真正的 isolated
+进程，`Process.isIsolated()`、`bindIsolatedService()`、keystore/TEE 身份与线程 ID 都是
+真实值。系统服务（uid < 10000）与 root/KSU allowlist app 的视图不参与映射，保持原样。
+
 ## 内核参数
 
 `CONFIG_USER_NS=y` + `CONFIG_NAMESPACES=y`：容器与部分 root 工具需要。
@@ -327,3 +368,27 @@ Custom ROM/SystemProperties 的 layout 检查使用 `pread64`，因此会看到�
   unavailable/coverage-reduced，runtime heap 关键字被非可执行匿名映射窗口过滤。
   若要求 LSPosed 卡片显示完整 allClear，需要改检测器或实际 ART classloader 注册，内核
   不会伪造合法的 classloader count。
+
+### 2026-12-24 — 修正 isolated 调用链：仅系统服务 Binder 映射，去掉 worker 自身身份伪装
+
+- **现象**：`23ec35c`（`6792a78` 之后继续保留 Binder + /proc/UID 视图映射）上，
+  Duck Detector / Maple 检测卡住或打不开，WeChat 打开支付扫一扫闪退；春秋仍 native
+  SIGABRT。`63fa80c` 上同一批应用正常。
+- **根因**：`patch_abk_isolated_view.py` 把 isolated worker 的 getuid/getgid/getpid/
+  gettid/getppid、`/proc` status/stat/cmdline/attr、groups/caps/seccomp、readdir 和
+  proc inode 属主全部伪装成 target 主进程；`patch_abk_isolated_binder.py` 又对**所有**
+  Binder 目标改 sender_euid/sender_pid，且未对 KSU allowlist/root app 做门控。
+  Android 依赖真实 isolated UID 的契约被破坏：
+  - `Process.isIsolated()` 基于 getuid，失败后 Duck 的 isolated helper `onBind()`
+    返回 null、WeChat Chromium `ChildProcessServiceWrapper` 走错分支、Maple 的
+    isolatedProcessServices 失效；
+  - 所有线程 gettid 都等于 target 主进程 PID，破坏 ART/Binder 线程身份；
+  - groups/PPID/SELinux/caps 伪装使 LSPosed group audit、TEE grant domain
+    （`Process.myUid()`）等自检失败；
+  - 全局 Binder 映射改写了 app 内部与 keystore2 的调用者身份。
+- **修复**：删除 `patch_abk_isolated_view.py` 及其构建步骤；重写 isolated Binder 映射：
+  只在接收者为 system_server、发送者为 mode-5 表中的 target app 的 isolated worker、
+  且 target 不是 KSU allowlist/root app 时，才改 sender_euid/sender_pid；worker 自身
+  与其它 Binder 目标全部保持真实。系统服务/root app 视图不变。
+- **构建**：分支 `dev`，提交 `<pending>`，kernel-custom run `<pending>`。
+- **验证**：待用户刷入后复测 Duck/Maple/WeChat/春秋。

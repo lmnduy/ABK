@@ -6876,21 +6876,18 @@ jobs:
           fi
 
           SRC="$KERNEL_ROOT/common/fs/susfs.c"
-          SYS="$KERNEL_ROOT/common/kernel/sys.c"
           HDR="$KERNEL_ROOT/common/include/linux/susfs.h"
           if grep -q 'ABK_ISOLATED_TARGET_ABK' "$SRC" \
             && grep -q 'abk_iso_pkg_upsert' "$SRC" \
             && grep -q 'mode == 5' "$SRC" \
-            && grep -q 'susfs_abk_effective_caller_uid' "$SYS" \
+            && grep -q 'susfs_abk_effective_caller_uid' "$SRC" \
             && grep -q 'susfs_abk_effective_caller_uid' "$HDR" \
+            && grep -q 'susfs_abk_isolated_binder_target_ok' "$SRC" \
+            && grep -q 'susfs_abk_isolated_binder_target_ok' "$HDR" \
             && grep -q 'susfs_abk_note_target_main' "$SRC" \
             && grep -q 'susfs_abk_target_main_pid' "$SRC" \
-            && grep -q 'susfs_abk_target_main_pid' "$HDR" \
-            && grep -q 'susfs_abk_target_main_cred' "$SRC" \
-            && grep -q 'susfs_abk_target_main_secid' "$SRC" \
-            && grep -q 'susfs_abk_target_seccomp_mode' "$SRC" \
-            && grep -q 'susfs_abk_target_main_cred' "$HDR"; then
-            echo "[ABK] isolated target mapping verified (mode-5 target package table + effective caller + target-main identity/cred/seccomp snapshot)"
+            && grep -q 'susfs_abk_target_main_pid' "$HDR"; then
+            echo "[ABK] isolated target mapping verified (mode-5 target table + effective caller + known-target/root-app gate + target-main PID snapshot)"
           else
             echo "::error::ABK isolated target mapping verification FAILED"
             exit 1
@@ -6916,51 +6913,12 @@ jobs:
           if grep -q 'ABK_ISOLATED_BINDER' "$BINDER" \
             && grep -q 'susfs_abk_effective_caller_uid' "$BINDER" \
             && grep -q 'susfs_abk_note_target_main' "$BINDER" \
-            && grep -q 'susfs_abk_target_main_pid' "$BINDER"; then
-            echo "[ABK] isolated Binder call-chain mapping verified (sender_euid/sender_pid + target-main snapshot)"
+            && grep -q 'susfs_abk_target_main_pid' "$BINDER" \
+            && grep -q 'susfs_abk_isolated_binder_target_ok' "$BINDER" \
+            && grep -q 'system_server' "$BINDER"; then
+            echo "[ABK] isolated Binder call-chain verified (system_server-only sender_euid/sender_pid mapping, known-target + root-app gate; worker identity and other Binder targets stay real)"
           else
             echo "::error::ABK isolated Binder call-chain mapping verification FAILED"
-            exit 1
-          fi
-      - name: 内核统一 isolated 进程的 /proc 与 UID syscall 视图 (ABK)
-        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
-        working-directory: ${{ env.KERNEL_ROOT }}
-        run: |
-          set -uo pipefail
-
-          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_abk_isolated_view.py"
-          if [ ! -f "$PATCHER" ]; then
-            echo "::error::ABK isolated view patcher not found: $PATCHER"
-            exit 1
-          fi
-          if ! python3 "$PATCHER" "$KERNEL_ROOT"; then
-            echo "::error::ABK isolated view patcher FAILED; isolated workers would still report their own UID in /proc/getuid"
-            exit 1
-          fi
-
-          PROC="$KERNEL_ROOT/common/fs/proc/array.c"
-          BASE="$KERNEL_ROOT/common/fs/proc/base.c"
-          GROUPS_SRC="$KERNEL_ROOT/common/kernel/groups.c"
-          SYS="$KERNEL_ROOT/common/kernel/sys.c"
-          if grep -q 'ABK_ISOLATED_VIEW' "$PROC" \
-            && grep -q 'abk_status_uid' "$PROC" \
-            && grep -q 'abk_status_pid' "$PROC" \
-            && grep -q 'abk_status_cred' "$PROC" \
-            && grep -q 'abk_status_seccomp' "$PROC" \
-            && grep -q 'ABK_ISOLATED_VIEW' "$BASE" \
-            && grep -q 'abk_iso_proc_fix_owner' "$BASE" \
-            && grep -q 'abk_hide_isolated_task' "$BASE" \
-            && grep -q 'abk_iso_proc_attr_secid' "$BASE" \
-            && grep -q 'susfs_abk_target_main_cmd' "$BASE" \
-            && grep -q 'ABK_ISOLATED_VIEW' "$GROUPS_SRC" \
-            && grep -q 'susfs_abk_target_main_cred' "$GROUPS_SRC" \
-            && grep -q 'ABK_ISOLATED_VIEW' "$SYS" \
-            && grep -q 'abk_identity_uid' "$SYS" \
-            && grep -q 'abk_identity_pid' "$SYS" \
-            && grep -q 'abk_identity_ppid' "$SYS"; then
-            echo "[ABK] isolated proc status/stat/readdir owner, PID/PPID/comm/cmdline, groups/caps/seccomp/SELinux and UID/GID syscall view mapping verified (system/root keep real)"
-          else
-            echo "::error::ABK isolated view mapping verification FAILED"
             exit 1
           fi
       - name: 挂载视角按 target uid 生效 (ABK)

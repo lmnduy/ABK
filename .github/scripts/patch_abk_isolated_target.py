@@ -5,6 +5,7 @@ Isolated workers run with UID 90000-99999 (app zygote / isolated_app), while
 HMA's per-target SUID/SUSFS policies are keyed by the target app's normal UID.
   * getpriority()/setpriority() hidden-UID lookup
   * per-target sus_path hide_from
+  * the Binder call-chain identity used for system_server policy
 therefore did not apply to those workers.
 
 This patcher adds a small target-package -> target-UID table to the kernel.
@@ -13,7 +14,14 @@ The table is populated by HMA's existing policy-file loader using mode 5 lines:
 The worker's package is read from its argv[0] (set by Android to
 "<package>:<processed name>"), and the effective caller UID is the mapped target
 UID.  App-zygote workers also have the app zygote as real_parent, which is used
-as a fallback.  No Java-side process-name changes are needed.
+as a fallback.
+
+The same table marks which target UIDs are configured by HMA.  The Binder
+call-chain patch only translates a worker to a *known* target app, and skips
+KSU-allowlisted/root apps, so system and root apps keep their original view.
+A tiny target-process snapshot records the PID of the target app's main process
+for Binder sender-PID consistency; it is not used to rewrite any /proc view or
+any syscall result of the worker.
 
 Usage:
     patch_abk_isolated_target.py <kernel_root>
@@ -43,6 +51,16 @@ struct abk_iso_pkg_entry {
 static struct hlist_head abk_iso_pkg_table[ABK_ISO_PKG_HASH];
 static DEFINE_MUTEX(abk_iso_pkg_mutex);
 
+#define ABK_TARGET_UID_FIRST 10000
+#define ABK_TARGET_UID_SLOTS 10000
+static u8 abk_iso_target_uid_known[ABK_TARGET_UID_SLOTS];
+static pid_t abk_target_main_pid[ABK_TARGET_UID_SLOTS];
+static pid_t abk_target_any_pid[ABK_TARGET_UID_SLOTS];
+
+#if IS_ENABLED(CONFIG_KSU)
+extern bool __ksu_is_allow_uid_for_current(uid_t uid);
+#endif
+
 static unsigned int abk_iso_pkg_hash(const char *pkg)
 {
 	unsigned int h = 0;
@@ -58,6 +76,9 @@ static void abk_iso_pkg_upsert(const char *pkg, uid_t target_uid)
 
 	if (!pkg || !*pkg || target_uid < 10000)
 		return;
+	if (target_uid >= ABK_TARGET_UID_FIRST &&
+	    target_uid < ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
+		WRITE_ONCE(abk_iso_target_uid_known[target_uid - ABK_TARGET_UID_FIRST], 1);
 	h = abk_iso_pkg_hash(pkg);
 	mutex_lock(&abk_iso_pkg_mutex);
 	hlist_for_each_entry(entry, &abk_iso_pkg_table[h], node) {
@@ -111,6 +132,35 @@ static int abk_iso_current_pkg(char *out, size_t out_len)
 	return i > 0;
 }
 
+/* A normal app process has argv[0] == package; a secondary process has
+ * "package:<process>" and the app-zygote template is "<package>_zygote".
+ * Only a process whose argv[0] is the package itself counts as the target
+ * app's main process. */
+static bool abk_iso_current_process_is_main(void)
+{
+	struct mm_struct *mm = current->mm;
+	char buf[ABK_ISO_PKG_MAX];
+	int i;
+
+	if (!mm || !mm->arg_start)
+		return false;
+	if (copy_from_user_nofault(buf, (void __user *)mm->arg_start,
+				   sizeof(buf) - 1))
+		return false;
+	buf[sizeof(buf) - 1] = '\0';
+	for (i = 0; i < (int)sizeof(buf) - 1; i++) {
+		if (!buf[i])
+			break;
+		if (buf[i] == ':')
+			return false;
+	}
+	if (i <= 0 || i >= (int)sizeof(buf) - 1)
+		return false;
+	if (i > 7 && !strcmp(buf + i - 7, "_zygote"))
+		return false;
+	return true;
+}
+
 static uid_t abk_iso_parent_target_uid(void)
 {
 	struct task_struct *parent;
@@ -146,132 +196,72 @@ uid_t susfs_abk_effective_caller_uid(uid_t caller)
 	return caller;
 }
 
-/* ABK target-main identity snapshot: a normal target app main thread reports
- * its own PID/PPID/comm once through Binder.  Isolated workers of that UID
- * then present the same PID/PPID/comm to app/system readers, while
- * system/root continue to read the real isolated task values directly. */
-#define ABK_TARGET_UID_FIRST 10000
-#define ABK_TARGET_UID_SLOTS 10000
-static pid_t abk_target_main_pid[ABK_TARGET_UID_SLOTS];
-static pid_t abk_target_main_ppid[ABK_TARGET_UID_SLOTS];
-static char abk_target_main_comm[ABK_TARGET_UID_SLOTS][TASK_COMM_LEN];
-static char abk_target_main_cmd[ABK_TARGET_UID_SLOTS][64];
-static const struct cred *abk_target_main_cred[ABK_TARGET_UID_SLOTS];
-static u32 abk_target_main_secid[ABK_TARGET_UID_SLOTS];
-static u32 abk_target_seccomp_mode[ABK_TARGET_UID_SLOTS];
-static int abk_target_seccomp_filters[ABK_TARGET_UID_SLOTS];
-static u32 abk_target_no_new_privs[ABK_TARGET_UID_SLOTS];
+/* Only explicitly configured HMA targets may be impersonated to system_server.
+ * KSU allowlisted / root apps keep their original caller identity. */
+bool susfs_abk_isolated_binder_target_ok(uid_t uid)
+{
+	if (uid < ABK_TARGET_UID_FIRST ||
+	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
+		return false;
+	if (!READ_ONCE(abk_iso_target_uid_known[uid - ABK_TARGET_UID_FIRST]))
+		return false;
+#if IS_ENABLED(CONFIG_KSU)
+	if (__ksu_is_allow_uid_for_current(uid))
+		return false;
+#endif
+	return true;
+}
 
-void susfs_abk_note_target_main(uid_t uid, pid_t pid, pid_t ppid,
-				const char *comm)
+/* The target app's main process reports its own PID through Binder.  An
+ * isolated worker of the same app uses that PID when it calls system_server so
+ * sender_uid/sender_pid stay a coherent pair.  Nothing is exposed to the app's
+ * own /proc or syscall view.  A secondary process of the app is recorded only
+ * as a fallback for apps whose main process has a custom argv[0]. */
+void susfs_abk_note_target_main(uid_t uid, pid_t pid)
 {
 	unsigned int idx;
-	char pkg[ABK_ISO_PKG_MAX];
 
 	if (uid < ABK_TARGET_UID_FIRST ||
 	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS || pid <= 0)
 		return;
 	idx = uid - ABK_TARGET_UID_FIRST;
-	WRITE_ONCE(abk_target_main_pid[idx], pid);
-	WRITE_ONCE(abk_target_main_ppid[idx], ppid);
-	if (comm)
-		strscpy(abk_target_main_comm[idx], comm, TASK_COMM_LEN);
-	if (abk_iso_current_pkg(pkg, sizeof(pkg)))
-		strscpy(abk_target_main_cmd[idx], pkg, sizeof(abk_target_main_cmd[idx]));
-	{
-		const struct cred *cur = current_cred();
-		const struct cred *newcred = get_cred(cur);
-		const struct cred *oldcred = xchg(&abk_target_main_cred[idx], newcred);
-		u32 secid = 0;
+	WRITE_ONCE(abk_target_any_pid[idx], pid);
+	if (abk_iso_current_process_is_main())
+		WRITE_ONCE(abk_target_main_pid[idx], pid);
+}
 
-		if (oldcred)
-			put_cred(oldcred);
-		security_cred_getsecid(cur, &secid);
-		WRITE_ONCE(abk_target_main_secid[idx], secid);
-#ifdef CONFIG_SECCOMP
-		WRITE_ONCE(abk_target_seccomp_mode[idx], current->seccomp.mode);
-#ifdef CONFIG_SECCOMP_FILTER
-		WRITE_ONCE(abk_target_seccomp_filters[idx],
-			   atomic_read(&current->seccomp.filter_count));
-#endif
-#endif
-		WRITE_ONCE(abk_target_no_new_privs[idx],
-			   task_no_new_privs(current) ? 1 : 0);
-	}
+static pid_t abk_target_pid_live(uid_t uid, pid_t pid)
+{
+	struct task_struct *task;
+
+	if (pid <= 0)
+		return 0;
+
+	/* Reject a stale snapshot instead of attributing a system call to a dead
+	 * or reused PID. */
+	rcu_read_lock();
+	task = pid_task(find_vpid(pid), PIDTYPE_PID);
+	if (!task || __kuid_val(task_uid(task)) != uid)
+		pid = 0;
+	rcu_read_unlock();
+	return pid;
 }
 
 pid_t susfs_abk_target_main_pid(uid_t uid)
 {
+	unsigned int idx;
+	pid_t pid;
+
 	if (uid < ABK_TARGET_UID_FIRST ||
 	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
 		return 0;
-	return READ_ONCE(abk_target_main_pid[uid - ABK_TARGET_UID_FIRST]);
+	idx = uid - ABK_TARGET_UID_FIRST;
+	pid = abk_target_pid_live(uid, READ_ONCE(abk_target_main_pid[idx]));
+	if (pid <= 0)
+		pid = abk_target_pid_live(uid, READ_ONCE(abk_target_any_pid[idx]));
+	return pid;
 }
-
-pid_t susfs_abk_target_main_ppid(uid_t uid)
-{
-	if (uid < ABK_TARGET_UID_FIRST ||
-	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
-		return 0;
-	return READ_ONCE(abk_target_main_ppid[uid - ABK_TARGET_UID_FIRST]);
-}
-
-const char *susfs_abk_target_main_comm(uid_t uid)
-{
-	if (uid < ABK_TARGET_UID_FIRST ||
-	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
-		return NULL;
-	return abk_target_main_comm[uid - ABK_TARGET_UID_FIRST];
-}
-
-const char *susfs_abk_target_main_cmd(uid_t uid)
-{
-	if (uid < ABK_TARGET_UID_FIRST ||
-	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
-		return NULL;
-	return abk_target_main_cmd[uid - ABK_TARGET_UID_FIRST];
-}
-
-const struct cred *susfs_abk_target_main_cred(uid_t uid)
-{
-	if (uid < ABK_TARGET_UID_FIRST ||
-	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
-		return NULL;
-	return READ_ONCE(abk_target_main_cred[uid - ABK_TARGET_UID_FIRST]);
-}
-
-u32 susfs_abk_target_main_secid(uid_t uid)
-{
-	if (uid < ABK_TARGET_UID_FIRST ||
-	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
-		return 0;
-	return READ_ONCE(abk_target_main_secid[uid - ABK_TARGET_UID_FIRST]);
-}
-
-u32 susfs_abk_target_seccomp_mode(uid_t uid)
-{
-	if (uid < ABK_TARGET_UID_FIRST ||
-	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
-		return 0;
-	return READ_ONCE(abk_target_seccomp_mode[uid - ABK_TARGET_UID_FIRST]);
-}
-
-int susfs_abk_target_seccomp_filters(uid_t uid)
-{
-	if (uid < ABK_TARGET_UID_FIRST ||
-	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
-		return 0;
-	return READ_ONCE(abk_target_seccomp_filters[uid - ABK_TARGET_UID_FIRST]);
-}
-
-u32 susfs_abk_target_no_new_privs(uid_t uid)
-{
-	if (uid < ABK_TARGET_UID_FIRST ||
-	    uid >= ABK_TARGET_UID_FIRST + ABK_TARGET_UID_SLOTS)
-		return 0;
-	return READ_ONCE(abk_target_no_new_privs[uid - ABK_TARGET_UID_FIRST]);
-}
-'''.replace("ASILATED", "ISOLATED")
+'''
 
 
 def find_base(root):
@@ -321,14 +311,14 @@ def main():
         "#include <linux/sched.h>\n"
         "#include <linux/sched/mm.h>\n"
         "#include <linux/sched/task.h>\n"
-        "#include <linux/seccomp.h>\n"
         "#include <linux/cred.h>\n"
         "#include <linux/mm.h>\n"
         "#include <linux/slab.h>\n"
         "#include <linux/uaccess.h>\n"
         "#include <linux/list.h>\n"
+        "#include <linux/mutex.h>\n"
+        "#include <linux/pid.h>\n"
         "#include <linux/rcupdate.h>\n"
-        "#include <linux/security.h>\n"
         "#include <linux/string.h>\n"
         "#include <linux/uidgid.h>\n"
     )
@@ -368,26 +358,20 @@ def main():
         sys.exit(2)
     if "susfs_abk_effective_caller_uid" not in hdr:
         hdr = hdr.replace(HDR_ANCHOR, HDR_ANCHOR + "uid_t susfs_abk_effective_caller_uid(uid_t caller); /* ABK " + MARKER + " */\n", 1)
-    if "susfs_abk_note_target_main" not in hdr:
+    if "susfs_abk_isolated_binder_target_ok" not in hdr:
         hdr = hdr.replace(
             "uid_t susfs_abk_effective_caller_uid(uid_t caller); /* ABK " + MARKER + " */\n",
             "uid_t susfs_abk_effective_caller_uid(uid_t caller); /* ABK " + MARKER + " */\n"
-            "void susfs_abk_note_target_main(uid_t uid, pid_t pid, pid_t ppid, const char *comm); /* ABK " + MARKER + " */\n"
-            "pid_t susfs_abk_target_main_pid(uid_t uid); /* ABK " + MARKER + " */\n"
-            "pid_t susfs_abk_target_main_ppid(uid_t uid); /* ABK " + MARKER + " */\n"
-            "const char *susfs_abk_target_main_comm(uid_t uid); /* ABK " + MARKER + " */\n"
-            "const char *susfs_abk_target_main_cmd(uid_t uid); /* ABK " + MARKER + " */\n"
-            "const struct cred *susfs_abk_target_main_cred(uid_t uid); /* ABK " + MARKER + " */\n"
-            "u32 susfs_abk_target_main_secid(uid_t uid); /* ABK " + MARKER + " */\n"
-            "u32 susfs_abk_target_seccomp_mode(uid_t uid); /* ABK " + MARKER + " */\n"
-            "int susfs_abk_target_seccomp_filters(uid_t uid); /* ABK " + MARKER + " */\n"
-            "u32 susfs_abk_target_no_new_privs(uid_t uid); /* ABK " + MARKER + " */\n",
+            "bool susfs_abk_isolated_binder_target_ok(uid_t uid); /* ABK " + MARKER + " */\n"
+            "void susfs_abk_note_target_main(uid_t uid, pid_t pid); /* ABK " + MARKER + " */\n"
+            "pid_t susfs_abk_target_main_pid(uid_t uid); /* ABK " + MARKER + " */\n",
             1
         )
 
     save(src_path, src)
     save(hdr_path, hdr)
-    print("[ABK] isolated target mapping installed: package/UUID table + effective caller, " + src_path)
+    print("[ABK] isolated target mapping installed: package/UID table, known-target gate, "
+          "Binder target-main PID snapshot, " + src_path)
 
 
 if __name__ == "__main__":
