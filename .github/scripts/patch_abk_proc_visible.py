@@ -183,11 +183,12 @@ static bool abk_proc_root_comm(const char *comm)
 {
 	static const char *const tokens[] = {
 		"ksu", "susfs", "magisk", "apatch", "kernelpatch", "kpatch",
-		"zygisk", "lsposed", "scene", "droid", "ksud", "kernelsu"
+		"zygisk", "lsposed", "ksud", "kernelsu"
 	};
 	unsigned int i;
 
-	if (!strcmp(comm, "apd") || !strcmp(comm, "su"))
+	if (!strcmp(comm, "su") || !strcmp(comm, "scene-daemon") ||
+	    !strcmp(comm, "droidspaces") || !strcmp(comm, "zn-daemon"))
 		return true;
 	for (i = 0; i < ARRAY_SIZE(tokens); i++)
 		if (strstr(comm, tokens[i]))
