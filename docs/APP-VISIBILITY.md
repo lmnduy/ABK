@@ -189,6 +189,11 @@ isolated worker 生效：检测软件主进程与它的 isolated worker 调用�
   发送者是 90000–99999 的 isolated worker，并且映射出的 target UID 在 mode-5 表中、
   且不是 KernelSU allowlist/root app（`__ksu_is_allow_uid_for_current()`）时，
   才把该事务的 `sender_euid` 改成 target UID、`sender_pid` 改成该 target 主进程 PID；
+- **ActivityManagerService 的 Binder node 例外**：用第一次 isolated
+  `attachApplication`（26）/ MIUI `attachApplicationExt`（371）识别并缓存该 node，
+  之后发往该 node 的事务保持真实 isolated uid/pid——AMS 的
+  `attachApplicationLocked`/`finishAttachApplication` 会用 `mPidsSelfLocked.get(pid)`
+  并校验 `startUid`/`startSeq`，必须看到真实 isolated 身份；
 - target PID 优先由普通 app 主进程（argv[0] 为包名、不含 `:`、且不是 `..._zygote`）发
   Binder 时记录，其他同 uid 进程作为兜底；使用时校验 task 仍存活且 uid 一致；不记录/不
   改写任何 `/proc` 字段；
@@ -213,16 +218,20 @@ isolated worker 生效：检测软件主进程与它的 isolated worker 调用�
 - 全局映射 Binder sender（含 app 自己服务与 keystore2）会改 app 内部协议/TEE 的
   调用者身份；而且旧补丁没有对 KSU allowlist 的 root app 做门控。
 
-当前设计保留“调用链”：system_server 侧 HMA hooks 看到 target app UID/PID，系统 API
-的隐藏结果与 worker 自己的 app-side SUSFS/HMA 视图一致；但 worker 仍是真正的 isolated
-进程，`Process.isIsolated()`、`bindIsolatedService()`、keystore/TEE 身份与线程 ID 都是
-真实值。系统服务（uid < 10000）与 root/KSU allowlist app 的视图不参与映射，保持原样。
+当前设计保留“调用链”：system_server 中除 ActivityManagerService 外的 per-target HMA
+hooks（PackageManager、SettingsProvider、Imm、Installer、Accessibility 等）看到 target
+app UID/PID，系统 API 的隐藏结果与 worker 自己的 app-side SUSFS/HMA 视图一致；但 worker
+仍是真正的 isolated 进程，`Process.isIsolated()`、`bindIsolatedService()`、keystore/TEE
+身份与线程 ID 都是真实值。AMS 节点为了保证 isolated 进程 attach/lifecycle 正常，保持真实
+isolated uid/pid。系统服务（uid < 10000）与 root/KSU allowlist app 的视图不参与映射，保持
+原样。
 
 设计边界：worker 自己的 `getuid()`/`Process.isIsolated()` 仍是 isolated UID，而
-system_server 侧看到的 sender UID 是 target UID；两者不能同时伪装成 target，因为
-`Process.isIsolated()` 本身就读取 getuid。若检测器专门比较“自身 getuid”和“系统服务侧
-caller UID”，这仍是理论侧信道；正确的后续方向是让 HMA 在用户态策略判定时把 isolated
-caller 解析为 owner app，而不是在内核改 getuid/gettid。
+system_server 侧部分服务看到的 sender UID 是 target UID；两者不能同时伪装成 target，
+因为 `Process.isIsolated()` 本身就读取 getuid。若检测器专门比较“自身 getuid”和“系统
+服务侧 caller UID”，或检查 AMS 侧对 isolated worker 的隐藏结果，这仍是侧信道；正确的
+后续方向是让 HMA 在用户态策略判定时把 isolated caller 解析为 owner app，而不是在内核
+改 getuid/gettid。
 
 ## 内核参数
 
@@ -396,7 +405,9 @@ caller 解析为 owner app，而不是在内核改 getuid/gettid。
 - **修复**：删除 `patch_abk_isolated_view.py` 及其构建步骤；重写 isolated Binder 映射：
   只在接收者为 system_server、发送者为 mode-5 表中的 target app 的 isolated worker、
   且 target 不是 KSU allowlist/root app 时，才改 sender_euid/sender_pid；worker 自身
-  与其它 Binder 目标全部保持真实。系统服务/root app 视图不变。
+  与其它 Binder 目标全部保持真实。系统服务/root app 视图不变。（2026-12-24 复测又发现
+  ActivityManagerService 的 Binder node 必须保持真实 isolated 身份，见下文 “AMS Binder
+  node 排除”。）
 - **构建**：分支 `dev`，提交 `c81757c`，kernel-custom run `51509634767` 成功
   （BakaSU / android14 / 6.1.138 / 2025-06 / r11）；产物内核版本
   `6.1.138-android14-11-g5929004f86ffc-ab10027686-4k`，AK3 SHA-256
@@ -404,7 +415,7 @@ caller 解析为 owner app，而不是在内核改 getuid/gettid。
 - **验证**：待用户刷入后复测 Duck/Maple/WeChat/春秋；重点确认 isolated helper 能绑定、
   微信支付扫一扫不闪退、春秋不再 SIGABRT，且 MT 等 root app 视图不变。
 
-### 2026-12-24 复测 — Binder sender 映射破坏 AMS isolated 生命周期（方案调整）
+### 2026-12-24 复测 — Binder sender 映射与 AMS 生命周期（AMS Binder node 排除）
 
 - 用户刷入 `ab10027686` 后 detection 仍失败；`patch_abk_isolated_view.py` 的
   getuid/gettid/proc 伪装确实已经移除，`Process.isIsolated()` 这一层正常。
@@ -416,12 +427,23 @@ caller 解析为 owner app，而不是在内核改 getuid/gettid。
     u0a310}. Pid: 31368. Uid: 10310` 后 `Sending signal. PID: 31368 SIG: 9` — AMS 的
     ProcessRecord 校验失败，SIGKILL 了 Duck 主进程；
   - Duck 的 isolated heap service 最终 `failed to complete startup` → ANR。
-- 结论：AMS 的 `attachApplicationLocked`、进程/服务生命周期和 ProcessRecord 校验都依赖
-  真实的 isolated uid/pid；任何把 isolated worker 发往 system_server 的 Binder sender
-  身份改成 target app 的做法，都会破坏 isolated 进程启动。内核无法在不识别具体服务/
-  接口的情况下只映射“HMA 需要隐藏的 PM/AM 查询”，按 transaction code 过滤又随 Android
-  版本变化且会误伤其它系统服务。因此 **内核 Binder sender 映射必须撤销**。
-- 方案调整（待实现）：把 isolated→owner app 的解析移到 HMA system_server hooks 的
-  用户态策略层（`/proc/<pid>/cmdline` / parent app zygote uid 解析），只改 HMA 的
-  `shouldHide*`/caller 判定，不改 AMS 看到的真实 uid/pid。
+- 检查 AMS 字节码确认（`services_classes_dump.txt`）：
+  - `ActivityManagerService.attachApplication` / `attachApplicationExt` 从
+    `Binder.getCallingPid()` / `Binder.getCallingUid()` 取 pid/uid；
+    `attachApplicationLocked` 用 `mPidsSelfLocked.get(pid)` 找 ProcessRecord，并校验
+    `ProcessRecord.getStartUid() == uid`、`getStartSeq() == startSeq`；
+    `finishAttachApplication` 也取 caller pid/uid 再做同样校验。
+  - 因此 AMS 要的是**真实 isolated pid/uid/startSeq**；把 sender 改成 target app 后，AMS
+    会找到主 app 的 ProcessRecord（startSeq 不同），于是报 Mismatched 并 kill 主 app。
+- 修复方向（内核定向排除 AMS node，而不是全局回退）：
+  - 用 isolated worker 的第一次 `attachApplication`（26）/ MIUI `attachApplicationExt`
+    （371）识别 ActivityManagerService 的 Binder node；`abk_mark_ams_node()` 缓存
+    `target_node` 指针 + debug_id，之后发往该 node 的 sender 身份一律保持真实；
+    27/41/51/63/263 作为 node 尚未标记时的兜底跳过 code。
+  - 其他 system_server node（PackageManager、SettingsProvider、Imm、Installer、
+    Accessibility 等）继续映射，保持 HMA 的 per-target 系统 API 隐藏。
+  - 代价：AMS 节点上的 HMA ActivityManager hooks 对 isolated worker 不再看到 target
+    uid；以及 27/41/51/63 同时是部分 IPackageManager 方法的 code，这些特定 PM 方法
+    在 isolated worker 上也不映射。若后续需要 AMS 侧也一致，再把 isolated→owner 解析
+    做到 HMA 用户态 hooks。
 - 证据文件：`work/chunqiu/newkernel_diagnosis.txt`。
