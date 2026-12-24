@@ -189,8 +189,9 @@ isolated worker 生效：检测软件主进程与它的 isolated worker 调用�
   发送者是 90000–99999 的 isolated worker，并且映射出的 target UID 在 mode-5 表中、
   且不是 KernelSU allowlist/root app（`__ksu_is_allow_uid_for_current()`）时，
   才把该事务的 `sender_euid` 改成 target UID、`sender_pid` 改成该 target 主进程 PID；
-- 主进程 PID 由普通 app 主进程（argv[0] 不带 `:`）发 Binder 时记录，使用时校验
-  task 仍存活且 uid 一致；不记录/不改写任何 `/proc` 字段；
+- target PID 优先由普通 app 主进程（argv[0] 为包名、不含 `:`、且不是 `..._zygote`）发
+  Binder 时记录，其他同 uid 进程作为兜底；使用时校验 task 仍存活且 uid 一致；不记录/不
+  改写任何 `/proc` 字段；
 - 发往 app 自己的 Binder 服务、keystore2 和其他任何进程的事务保持真实 uid/pid；
 - isolated worker 自己的 `getuid/geteuid/getgid/...`、`getpid/gettid/getppid`、
   `/proc/self/status`、`/proc/<pid>/stat`、`/proc/<pid>/attr/current`、groups/caps/seccomp、
@@ -396,6 +397,9 @@ caller 解析为 owner app，而不是在内核改 getuid/gettid。
   只在接收者为 system_server、发送者为 mode-5 表中的 target app 的 isolated worker、
   且 target 不是 KSU allowlist/root app 时，才改 sender_euid/sender_pid；worker 自身
   与其它 Binder 目标全部保持真实。系统服务/root app 视图不变。
-- **构建**：分支 `dev`，提交 `c81757c`，kernel-custom run `51509634767`
-  （BakaSU / android14 / 6.1.138 / 2025-06 / r11）。
-- **验证**：待用户刷入后复测 Duck/Maple/WeChat/春秋。
+- **构建**：分支 `dev`，提交 `c81757c`，kernel-custom run `51509634767` 成功
+  （BakaSU / android14 / 6.1.138 / 2025-06 / r11）；产物内核版本
+  `6.1.138-android14-11-g5929004f86ffc-ab10027686-4k`，AK3 SHA-256
+  `49a623d5a08801cb4bfccc05a04dfbf85b600a5fb04e348e675b9696e81ba9be`。
+- **验证**：待用户刷入后复测 Duck/Maple/WeChat/春秋；重点确认 isolated helper 能绑定、
+  微信支付扫一扫不闪退、春秋不再 SIGABRT，且 MT 等 root app 视图不变。
