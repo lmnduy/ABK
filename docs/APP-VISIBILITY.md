@@ -403,3 +403,25 @@ caller 解析为 owner app，而不是在内核改 getuid/gettid。
   `49a623d5a08801cb4bfccc05a04dfbf85b600a5fb04e348e675b9696e81ba9be`。
 - **验证**：待用户刷入后复测 Duck/Maple/WeChat/春秋；重点确认 isolated helper 能绑定、
   微信支付扫一扫不闪退、春秋不再 SIGABRT，且 MT 等 root app 视图不变。
+
+### 2026-12-24 复测 — Binder sender 映射破坏 AMS isolated 生命周期（方案调整）
+
+- 用户刷入 `ab10027686` 后 detection 仍失败；`patch_abk_isolated_view.py` 的
+  getuid/gettid/proc 伪装确实已经移除，`Process.isIsolated()` 这一层正常。
+- 新根因是 `patch_abk_isolated_binder.py` 对 **system_server** 的 sender 身份映射：
+  - `attachApplicationLocked process:null startSeq:132 pid:15335 belongs to another
+    existing app:com.chunqiunativecheck startSeq:131` — isolated worker 的
+    `attachApplication` 被 AMS 当成主 app；
+  - `Mismatched or missing ProcessRecord: ProcessRecord{...31368:com.eltavine.duckdetector/
+    u0a310}. Pid: 31368. Uid: 10310` 后 `Sending signal. PID: 31368 SIG: 9` — AMS 的
+    ProcessRecord 校验失败，SIGKILL 了 Duck 主进程；
+  - Duck 的 isolated heap service 最终 `failed to complete startup` → ANR。
+- 结论：AMS 的 `attachApplicationLocked`、进程/服务生命周期和 ProcessRecord 校验都依赖
+  真实的 isolated uid/pid；任何把 isolated worker 发往 system_server 的 Binder sender
+  身份改成 target app 的做法，都会破坏 isolated 进程启动。内核无法在不识别具体服务/
+  接口的情况下只映射“HMA 需要隐藏的 PM/AM 查询”，按 transaction code 过滤又随 Android
+  版本变化且会误伤其它系统服务。因此 **内核 Binder sender 映射必须撤销**。
+- 方案调整（待实现）：把 isolated→owner app 的解析移到 HMA system_server hooks 的
+  用户态策略层（`/proc/<pid>/cmdline` / parent app zygote uid 解析），只改 HMA 的
+  `shouldHide*`/caller 判定，不改 AMS 看到的真实 uid/pid。
+- 证据文件：`work/chunqiu/newkernel_diagnosis.txt`。
