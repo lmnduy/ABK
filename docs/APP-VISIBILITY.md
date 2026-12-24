@@ -446,7 +446,17 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
     uid；以及 27/41/51/63 同时是部分 IPackageManager 方法的 code，这些特定 PM 方法
     在 isolated worker 上也不映射。若后续需要 AMS 侧也一致，再把 isolated→owner 解析
     做到 HMA 用户态 hooks。
+  - 覆盖评估：HMA 的 per-target hooks 主要在 PM/ComputerEngine（package 节点）、
+    ActivityStarter/ActivityTaskSupervisor（activity_task 节点）、
+    InputMethodManagerService、AccessibilityManagerService、PackageInstallerService、
+    SettingsProvider 等，不在 AMS node；BroadcastHook 虽然也 hook AMS，但用 broadcast
+    record 的 `callerPackage` 判断，不依赖 Binder calling uid。因此本次缩窄的主要损失是
+    isolated worker→AMS 的进程/服务管理 API 和上述 4 个重叠 PM 方法；主要包查询、活动
+    解析/启动、设置、无障碍、输入法、安装器仍保持 target app 映射。
 - 构建：分支 `dev`，提交 `05bb4a2`，并补充 system_server 重启后的 AMS node 重标记
-  （提交 `076024c`）；kernel-custom run `51518774287`（等待完成，run `51518539238`
-  已取消）。
+  （提交 `076024c`）；kernel-custom run `51518774287` 成功
+  （BakaSU / android14 / 6.1.138 / 2025-06 / r11）；产物内核版本
+  `6.1.138-android14-11-g5929004f86ffc-ab10016662-4k`，AK3 SHA-256
+  `8e27b9d8473ba068e0ffcbd5c0d0a4c0352347281450f3a807c59a73f97da408`。
+  之前的 run `51518539238` 已取消。
 - 证据文件：`work/chunqiu/newkernel_diagnosis.txt`。
