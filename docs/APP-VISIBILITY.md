@@ -446,4 +446,5 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
     uid；以及 27/41/51/63 同时是部分 IPackageManager 方法的 code，这些特定 PM 方法
     在 isolated worker 上也不映射。若后续需要 AMS 侧也一致，再把 isolated→owner 解析
     做到 HMA 用户态 hooks。
+- 构建：分支 `dev`，提交 `05bb4a2`，kernel-custom run `51518539238`（等待完成）。
 - 证据文件：`work/chunqiu/newkernel_diagnosis.txt`。
