@@ -460,3 +460,42 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
   `8e27b9d8473ba068e0ffcbd5c0d0a4c0352347281450f3a807c59a73f97da408`。
   之前的 run `51518539238` 已取消。
 - 证据文件：`work/chunqiu/newkernel_diagnosis.txt`。
+
+### 2026-12-24 晚 — 内核映射保留，HMA 用户态补齐未覆盖部分
+
+- 先刷入 AMS node 排除版 `ab10016662` 验证：
+  - Duck Detector 扫描完成，0 危险 / 2 警告（ADB、1 个属性信号）/ 22 就绪，28 秒；
+  - 春秋完成检查，异常项只有“USB 调试已开启”；
+  - Maple 正常打开（弹出 3.8.0 更新提示）；
+  - logcat 不再出现 `attachApplicationLocked`、`Mismatched or missing ProcessRecord`、
+    `failed to complete startup`。微信当前缓冲无崩溃日志，支付扫一扫未人工验证。
+- 结论：内核 Binder 映射（除 AMS node）有效，**保留该内核，不再为了这套逻辑重编内核**。
+  HMA 用户态解析作为补充，只补齐内核没有映射的 HMA 部分：
+  - AMS node 为生命周期保持真实 isolated uid/pid；如果 HMA 的 AMS 侧 hook 需要按 owner
+    app 判定，由 HMA 自己解析；
+  - 内核为保护 AMS 在 node 标记前跳过 27/41/51/63，这些 code 与 IPackageManager
+    `resolveIntent` / `resolveContentProvider` / `deletePackageAsUser` /
+    `addPersistentPreferredActivity` 重叠，因此这些特定 PM 调用此前也没有映射；
+  - 其他内核不做映射的 Binder 调用（非 system_server 接收者、未来新增目标等）也由 HMA
+    在自身 hook 内解析。
+- HMA 新增 `IsolatedCallerResolver`：
+  - 当前 Binder caller pid 的 `/proc/<pid>/status` Uid 匹配 isolated uid 时，直接读
+    `/proc/<pid>/cmdline`（`pkg:service:...` 的包前缀）；
+  - 不匹配时按 isolated uid 扫 `/proc`；仍不行则沿父进程链（app zygote / 主进程 /
+    隔离 worker）解析 owner；
+  - 只解析 `config.scope` 中的 HMA target；结果缓存 3 秒；支持多用户 isolated uid
+    （`uid % 100000` 在 90000–99999）；
+  - `ServiceUtils.getCallingApps`、`PmsHookTargetBase` 的 package hiding、uid
+    permission、StrongBox 入口使用 resolved owner uid；AMS 生命周期仍为真实 isolated
+    pid/uid/startSeq。
+- 构建：HMA run `51527332231`（commit `8cfc833`）成功；产物
+  `HMA-OSS-ZYGISK--8cfc833-release.zip`（SHA-256
+  `fffccb15fdcdefc297f563f74d624024cb4336becd5cdbb0fc1f3defa26a5e57`）和
+  `HMA-OSS--8cfc833-release.apk`（SHA-256
+  `ad2f9c0fb6bb3e21762368af5b6e05df2aad0d2c453fc90d004ca9b9b17ecb0f`）。内核不重编；
+  run `51527079133`（删 Binder 映射的实验）已取消，ABK 用 revert `a5c3d60` 恢复内核
+  Binder 映射。
+- 待验证：保持当前内核 `ab10016662`，只安装新 HMA module/APK 后重跑 Duck/Maple/春秋/
+  微信支付扫一扫；查看 HMA logcat 是否出现 `isolated uid ... -> owner uid ...`（尤其
+  AMS node 和 27/41/51/63 重叠 PM 调用）；若 `/proc` 读取被 SELinux 拒绝，需要补
+  诊断日志或换回退方案。
