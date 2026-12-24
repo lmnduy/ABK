@@ -7112,6 +7112,20 @@ jobs:
             exit 1
           fi
 
+      - name: /proc process visibility filter (ABK)
+        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
+        working-directory: ${{ env.KERNEL_ROOT }}
+        run: |
+          set -uo pipefail
+          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_abk_proc_visible.py"
+          [ -f "$PATCHER" ] || { echo "::error::proc visible patcher missing"; exit 1; }
+          python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::proc visible patcher FAILED"; exit 1; }
+          for SRC in "$KERNEL_ROOT/common/fs/susfs.c" "$KERNEL_ROOT/common/include/linux/susfs.h" "$KERNEL_ROOT/common/fs/proc/base.c"; do
+            [ -f "$SRC" ] || { echo "::error::missing $SRC"; exit 1; }
+            grep -q 'ABK_PROC_VISIBLE' "$SRC" || { echo "::error::proc visible marker missing in $SRC"; exit 1; }
+          done
+          echo "[ABK] /proc process visibility filter installed (system-original + W + self; system software full view)"
+
       - name: 编译内核
         uses: nick-fields/retry@v4
         with:
