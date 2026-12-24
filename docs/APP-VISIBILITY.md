@@ -495,7 +495,11 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
   `ad2f9c0fb6bb3e21762368af5b6e05df2aad0d2c453fc90d004ca9b9b17ecb0f`）。内核不重编；
   run `51527079133`（删 Binder 映射的实验）已取消，ABK 用 revert `a5c3d60` 恢复内核
   Binder 映射。
-- 待验证：保持当前内核 `ab10016662`，只安装新 HMA module/APK 后重跑 Duck/Maple/春秋/
-  微信支付扫一扫；查看 HMA logcat 是否出现 `isolated uid ... -> owner uid ...`（尤其
-  AMS node 和 27/41/51/63 重叠 PM 调用）；若 `/proc` 读取被 SELinux 拒绝，需要补
-  诊断日志或换回退方案。
+- 验证（2026-12-24 14:51）：HMA 模块 `-8cfc833` 已安装并加载。用 ioprobe 的
+  isolatedProcess 服务（owner UID 10346，HMA target）调用
+  `resolveContentProvider` / `resolveActivity`，日志出现
+  `(HMA-IsolatedCaller) isolated uid 99005 -> owner uid 10346`，duck/tencent.mm 的
+  resolve 结果均为 null；没有 `/proc` AVC denial。第一次不带这些调用的 isolated 运行
+  没有 resolver 日志，说明它只在内核未映射的缺口触发。Duck 回归 0 危险 / 2 警告 /
+  26 秒，无 attach/Mismatched 日志。
+- 证据：`work/chunqiu/hma_mapping_diagnosis.txt`。
