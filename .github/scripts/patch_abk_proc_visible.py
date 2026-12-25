@@ -375,6 +375,79 @@ LOOKUP_NEW = (
     "\tresult = proc_pid_instantiate(dentry, task, NULL);\n"
 )
 
+PID_GETATTR_OLD = (
+    "int pid_getattr(struct user_namespace *mnt_userns, const struct path *path,\n"
+    "\t\tstruct kstat *stat, u32 request_mask, unsigned int query_flags)\n"
+    "{\n"
+    "\tstruct inode *inode = d_inode(path->dentry);\n"
+    "\tstruct proc_fs_info *fs_info = proc_sb_info(inode->i_sb);\n"
+    "\tstruct task_struct *task;\n"
+    "\n"
+    "\tgeneric_fillattr(&init_user_ns, inode, stat);\n"
+    "\n"
+    "\tstat->uid = GLOBAL_ROOT_UID;\n"
+    "\tstat->gid = GLOBAL_ROOT_GID;\n"
+    "\trcu_read_lock();\n"
+    "\ttask = pid_task(proc_pid(inode), PIDTYPE_PID);\n"
+    "\tif (task) {\n"
+    "\t\tif (!has_pid_permissions(fs_info, task, HIDEPID_INVISIBLE)) {\n"
+    "\t\t\trcu_read_unlock();\n"
+    "\t\t\t/*\n"
+    "\t\t\t * This doesn't prevent learning whether PID exists,\n"
+    "\t\t\t * it only makes getattr() consistent with readdir().\n"
+    "\t\t\t */\n"
+    "\t\t\treturn -ENOENT;\n"
+    "\t\t}\n"
+    "\t\ttask_dump_owner(task, inode->i_mode, &stat->uid, &stat->gid);\n"
+    "\t}\n"
+    "\trcu_read_unlock();\n"
+    "\treturn 0;\n"
+    "}\n"
+)
+
+PID_GETATTR_NEW = (
+    "int pid_getattr(struct user_namespace *mnt_userns, const struct path *path,\n"
+    "\t\tstruct kstat *stat, u32 request_mask, unsigned int query_flags)\n"
+    "{\n"
+    "\tstruct inode *inode = d_inode(path->dentry);\n"
+    "\tstruct proc_fs_info *fs_info = proc_sb_info(inode->i_sb);\n"
+    "\tstruct task_struct *task;\n"
+    "\n"
+    "\tgeneric_fillattr(&init_user_ns, inode, stat);\n"
+    "\n"
+    "\tstat->uid = GLOBAL_ROOT_UID;\n"
+    "\tstat->gid = GLOBAL_ROOT_GID;\n"
+    "\trcu_read_lock();\n"
+    "\ttask = pid_task(proc_pid(inode), PIDTYPE_PID);\n"
+    "\tif (task)\n"
+    "\t\tget_task_struct(task);\n"
+    "\trcu_read_unlock();\n"
+    "\tif (!task)\n"
+    "\t\treturn 0;\n"
+    "\n"
+    "\t{\n"
+    "\t\tstruct abk_proc_view abk_view;\n"
+    "\n"
+    "\t\tabk_proc_view_init(&abk_view);\n"
+    "\t\tif (!abk_proc_task_visible(task, &abk_view)) {\n"
+    "\t\t\tput_task_struct(task);\n"
+    "\t\t\treturn -ENOENT;\n"
+    "\t\t}\n"
+    "\t}\n"
+    "\n"
+    "\trcu_read_lock();\n"
+    "\tif (!has_pid_permissions(fs_info, task, HIDEPID_INVISIBLE)) {\n"
+    "\t\trcu_read_unlock();\n"
+    "\t\tput_task_struct(task);\n"
+    "\t\treturn -ENOENT;\n"
+    "\t}\n"
+    "\ttask_dump_owner(task, inode->i_mode, &stat->uid, &stat->gid);\n"
+    "\trcu_read_unlock();\n"
+    "\tput_task_struct(task);\n"
+    "\treturn 0;\n"
+    "}\n"
+)
+
 
 def die(msg):
     sys.stderr.write("::error::" + msg + "\n")
@@ -503,6 +576,9 @@ def patch_base(path):
     )
     text = replace_unique(
         text, LOOKUP_OLD, LOOKUP_NEW, path, "proc_pid_lookup body"
+    )
+    text = replace_unique(
+        text, PID_GETATTR_OLD, PID_GETATTR_NEW, path, "pid_getattr body"
     )
     save(path, text)
 
