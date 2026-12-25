@@ -503,3 +503,51 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
   没有 resolver 日志，说明它只在内核未映射的缺口触发。Duck 回归 0 危险 / 2 警告 /
   26 秒，无 attach/Mismatched 日志。
 - 证据：`work/chunqiu/hma_mapping_diagnosis.txt`。
+
+### 2026-12-24 下午 — /proc 进程与内核驱动可见性过滤
+
+- 用户要求：除了包名 API / mount 映射，普通应用（含 isolated helper）的 `/proc` 也要按
+  HMA 白名单模板过滤；系统原有和白名单能看到的保留，其余一律隐藏；系统软件（即使也在
+  白名单里）必须保持完整视图，避免开机 / 系统组件异常；同时处理内核驱动 / 非 stock
+  模块。
+- 语义（已确认）：
+  - 普通 app（含 W 应用自身、isolated helper）：可见 = 系统原有进程 + 全局白名单模板
+    W（含 alwaysVisible）+ 自己；其余 app / root 驱动进程隐藏。
+  - 完整视图：uid < 10000；KernelSU allowlist；系统 / preinstalled app（`FLAG_SYSTEM`、
+    `FLAG_UPDATED_SYSTEM_APP`、system / product / vendor / odm / cust / apex 来源或
+    `packagesShouldNotHide`）；已知 root 工具包（`SUSFS_SENSITIVE_PACKAGES`）只获得
+    完整视图，不作为可见进程暴露。
+  - root 驱动守护进程：uid < 10000 且可执行文件在 `/data`（或 comm 命中 root 关键字）
+    一律隐藏；系统分区可执行文件和普通内核线程保留。
+- 实现：
+  - HMA manager `SusfsSyncer` 新增 `proc_visible.txt`：`<flags>\t<uid>\t<pkg>`，flags
+    1=可见、2=仅完整视图（root 工具）、3=可见+完整（系统软件）；`ConfigManager`
+    新增 `whitelistPackages`（全局 W）。
+  - `device/susfs_sync.sh` 生成 kernel policy mode 6（`6|uid|flags`），并枚举非 stock
+    out-of-tree 模块，对普通 app UID（排除系统 / root / KSU allowlist）用 mode 1 隐藏
+    `/sys/module/<name>`。
+  - kernel `patch_abk_proc_visible.py` 在 `fs/susfs.c` 新增 UID 表和 mode 6 解析 / 提交；
+    在 `proc_pid_readdir`、`proc_pid_lookup`、`proc_pid_permission` 接入过滤；用
+    `/data` 的 s_dev 识别用户态 root daemon 的可执行文件。
+  - `proc_pid_permission` 对不可见 task 在 `has_pid_permissions` 前直接返回 `-ENOENT`，
+    不返回 `-EPERM` / `-EACCES`；`proc_pid_lookup` 同样返回 `-ENOENT`，`proc_pid_readdir`
+    直接跳过。普通应用无法用错误码区分“不存在”与“被隐藏”。
+  - `/proc/kallsyms`、`/proc/modules`、`/proc/devices`、`/proc/misc`、`/proc/config.gz`
+    仍由既有 SELinux 对 app 拒绝；本次不改这些整文件权限。
+  - 非 stock 模块判定：stock `.ko` 目录（vendor / vendor_dlkm / system / system_dlkm
+    含 kernel-version 子目录与 flatten / product / odm / cust）+ 无 `(O)` 的 in-tree
+    模块；其余 out-of-tree 加载模块按非 stock 处理。该规则会把 vendor_boot ramdisk
+    中没有可见 `.ko` 的 out-of-tree stock 模块（本机 `bootinfo` / `debug_ext` /
+    `swinfo`）也视为非 stock；系统软件视图不受影响。
+  - HMA sync 开机后 120s 才加载 policy，与既有 SUSFS 路径同步一致；管理器中的
+    “SUSFS 同步”会立即生成新表。
+- 构建：ABK run `51538915776`（run 141，commit `4d63a95`）成功；产物内核版本
+  `6.1.138-android14-11-g5929004f86ffc-ab10016290-4k`，AK3
+  `work/chunqiu/abk_ak3_141/android14-6.1.138-2025-06-AnyKernel3.zip`（SHA-256
+  `541344c435c43204e3a1fba32b982dfedee01e41c8e25c99e5a8ea9f2bd472f5`）。HMA run
+  `51540278232`（run 115，commit `b1d73c4`）成功。此前 run 140 因收窄 root comm
+  关键字（避免把 `android*` 等系统进程误判为 root）而取消并重编。设备当时离线，
+  尚未做刷入后的运行时验证；用户选择自行刷入。
+- 未包含在 run 141 AK3 内的后续小修补：`abk_proc_task_visible` 读取
+  `task->real_parent` 时全程放到 RCU read lock 内，避免退出/重挂父进程竞态；只影响
+  isolated 目标的分支，需下一次重编才进入内核二进制。

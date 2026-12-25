@@ -263,10 +263,9 @@ static bool abk_proc_task_visible(struct task_struct *task,
 	if (appid >= 90000U && appid <= 99999U) {
 		uid_t puid = 0;
 
-		if (!task->real_parent)
-			return false;
 		rcu_read_lock();
-		puid = task_uid(task->real_parent).val;
+		if (task->real_parent)
+			puid = task_uid(task->real_parent).val;
 		rcu_read_unlock();
 		if (puid == view->eff)
 			return true;
