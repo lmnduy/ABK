@@ -67,18 +67,34 @@ proc sysfs configfs bpf tracefs debugfs fuse fuseblk overlay
 ## 4. jit-cache 映射规范化（`patch_abk_maps_jit_filter.py`）
 
 `/proc/<pid>/maps`、`smaps` 对普通 app uid **不再删除** ART 的 `jit-cache` VMA 行，而是保留
-同一 VMA 的地址范围、权限、pgoff、dev、inode，仅把显示路径改为
-`/memfd:jit-zygote-cache (deleted)`：
+同一 VMA 的地址范围与权限，把显示路径改为 `[anon:dalvik-jit-code-cache]`，并把显示用
+`pgoff`、`dev`、`inode` 同时置 0（正常匿名 named ART 映射没有 memfd backing identity）：
 
 - 旧实现整行跳过 jit-cache VMA，会在 maps 中留下 64MB（r--s + r-xs）可读空洞；Maple 3.9 的
   `ace_map_gap_readability` 按 5MB 步长采样并直接读取空隙地址，会报“内存映射可见性异常”。
-- `jit-zygote-cache` 属于 Maple 自己的 ART code-cache 基线（`W4.a`、`L6.g`），也是 Duck
-  `maps_reader.cpp` 认可的 benign ART code cache；它不包含 Duck `vmap_probe.cpp` 统计的
-  字面子串 `jit-cache`，因此不会回归 “JIT cache drift”。
-- 真实 VMA、file、inode 均不修改；只影响 app-uid reader 的路径显示。
+- `/memfd:jit-zygote-cache (deleted)`（run 144）能让 Maple 通过，但 Duck 43d5693 的
+  `legacy_map_identity_detector.cpp::classify_cache()` 把它归为 `CacheGroup::kZygote`；
+  注入 dex 后多个不同 inode 被报 High “Multiple ART zygote JIT cache backing inodes”。
+  `/memfd:jit-cache` 则同样会被归为 `kApp` 并报多 inode。
+- 最终用 Duck `classify_cache()` 不匹配的匿名 ART 名字 `[anon:dalvik-jit-code-cache]`：
+  - Maple `W4.a` 含 `dalvik-jit-code-cache`；`W4.c()` 支持 `[anon:...]`，`L6.g()` 精确包含该
+    别名，因此仍识别为 ART JIT baseline；
+  - Duck `self_art_method_integrity.cpp` 的 JIT cache 合法名字表精确包含
+    `[anon:dalvik-jit-code-cache]`；
+  - Duck `maps_reader.cpp`、`MemoryExecutableMapsAuditProbe` 将其视作 benign ART code cache；
+  - Duck `vmap_probe.cpp` 仍只统计字面量 `jit-cache`，该别名不含此子串。
+- 地址范围与权限保留；真实 VMA、file、inode 均不修改；只影响 app-uid reader 的显示行。
+- 同一 VMA 在 `/proc/<pid>/map_files/` 的条目对普通 app uid 隐藏：`readdir` 跳过；
+  `proc_map_files_lookup` 返回 ENOENT；`map_files_get_link` 返回 ENOENT；dentry revalidate
+  返回失效。因为正常匿名映射没有 `map_files` symlink，所以不会再通过该接口暴露真实
+  jit-cache 路径或 inode。
+- `/proc/<pid>/numa_maps` 对 alias VMA 省略 `file=` 路径（正常匿名映射也没有 file 路径）。
+- 显示身份归零的锚点改为 main header 前 `}` + `start = vma->vm_start;`，**不再依赖
+  `VMA_PAD_START` / `show_vma_header_prefix` 的签名**；`map_files` 四个入口和 `numa_maps`
+  均已纳入 patch 的 anchor 唯一性验证。
 
 门控：`uid < 10000` 和 **KSU allowlist 里的应用**保留真实 `jit-cache` 路径，其余 app uid
-（含 isolated helper）使用 `jit-zygote-cache` 别名。
+（含 isolated helper）使用 `[anon:dalvik-jit-code-cache]` 别名。
 
 ## 5. SELinux 上下文隐藏（`patch_abk_selinux_ctx_hide.py`）
 
@@ -631,15 +647,39 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
   留下 64MB 可读空洞；Maple 在空隙按 5MB 采样并直接读取，报告 5 个地址。VMA 本身仍存在
   且可读，不是内存损坏。`run-as com.abk.ioprobe cat /proc/self/maps` 中 jit-cache 行数
   为 0，而 root 视图有 22 行，证实是显示层过滤造成的。
-- **修复**：提交 `3cbcadf` 不再删除 VMA 行，`show_map_vma()` 仅对普通 app uid 将 jit-cache
-  的显示路径改为 `/memfd:jit-zygote-cache (deleted)`；地址、权限、pgoff、dev、inode 原样
-  保留。`jit-zygote-cache` 在 Maple 的 `W4.a`/`L6.g` ART 基线中，且不含 Duck
-  `vmap_probe.cpp` 统计的字面量 `jit-cache`；Duck `maps_reader.cpp` 也将其视作 benign ART
-  code cache。root、uid<10000 与 KSU allowlist 应用保留真实 `jit-cache` 路径。
-- 初版别名 `jit-code-cache`（run 143，commit 2791aea）被取消：Maple `W4.c()` 把
-  `/memfd:...` 归一化为成员名后必须命中 `W4.a`，`jit-code-cache` 不是其基线名字。
-- ABK run 144（commit 3cbcadf）成功：内核版本
-  `6.1.138-android14-11-g5929004f86ffc-ab10019854-4k`；AK3
+- **修复迭代**：
+  - 初版别名 `jit-code-cache`（run 143，commit 2791aea，构建前取消）：Maple `W4.c()` 把
+    `/memfd:...` 归一化为成员名后必须命中 `W4.a`，`jit-code-cache` 不是其基线名字。
+  - commit `3cbcadf` / run 144：`show_map_vma()` 不再删除 VMA 行，仅把普通 app uid 的
+    jit-cache 显示路径改为 `/memfd:jit-zygote-cache (deleted)`；地址、权限、pgoff、dev、
+    inode 原样保留。用户刷入 run 144 后 **Maple 通过**；但 Duck
+    `2026.12.25-43d5693` 报告仍报 High “Multiple ART zygote JIT cache backing inodes”。
+  - 原因：Duck `legacy_map_identity_detector.cpp::classify_cache()` 把
+    `/memfd:jit-zygote-cache` 归为 `CacheGroup::kZygote`，按 executable/writable/readonly
+    统计 distinct inode；HMA 注入 dex 后同一组有多个 inode，于是 High。`/memfd:jit-cache`
+    也会归为 `kApp` 并报多 inode。
+  - **最终修复 commit `c3b2160` + `3c5a697` + `126fa24`**：改用匿名 ART 名字
+    `[anon:dalvik-jit-code-cache]`，对 alias 行把显示的 `pgoff`、`dev`、`inode` 同时置 0
+    （正常匿名 named ART 映射没有 memfd backing identity）；同时隐藏 app 视角的
+    `map_files` 条目、在 `numa_maps` 省略其 `file=` 路径，并用不依赖
+    `VMA_PAD_START`/`show_vma_header_prefix` 签名的 `}`+`start` 锚点完成归零。
+    Duck `classify_cache()` 不认可这个匿名名字（返回 kNone），而且 inode=0 会在进入分组
+    前被 legacy detector 跳过，因此不再产生多 inode 分组；
+    同时 Maple `W4.c/L6.g` 认可 `dalvik-jit-code-cache`，Duck
+    `self_art_method_integrity.cpp` 的合法 JIT cache 表也精确包含该匿名名，
+    `maps_reader.cpp` / `MemoryExecutableMapsAuditProbe` 亦视作 benign ART code cache；
+    `vmap_probe.cpp` 只统计字面量 `jit-cache`，该名字不含此子串。
+  - root、uid<10000 与 KSU allowlist 应用仍保留真实 `jit-cache` 路径。
+- ABK run 144（commit `3cbcadf`）成功：内核
+  `...ab10019854-4k`；AK3
   `work/chunqiu/abk_ak3_144/android14-6.1.138-2025-06-AnyKernel3.zip`（SHA-256
-  `c6089caf1a9fc83c2d99b8936bf106edb7f34496f98aac793954a4f17dc72f2c`）。已下载，等待用户
-  刷入后复测 Maple 无该危险、Duck 无 JIT cache drift；当前尚未做刷入后的运行时验证。
+  `c6089caf1a9fc83c2d99b8936bf106edb7f34496f98aac793954a4f17dc72f2c`）。用户已刷入；
+  Maple 通过，Duck 多 inode 回归见上。
+- run 145（commit `c3b2160`，仅 anon 名称）在加入 inode/dev/pgoff 归零前取消；
+  run 146（commit `3c5a697`，仅归零）在加入 map_files/numa 覆盖前取消；
+  **ABK run 147（commit `126fa24`）成功**：内核
+  `6.1.138-android14-11-g5929004f86ffc-ab10005279-4k`；AK3
+  `work/chunqiu/abk_ak3_147/android14-6.1.138-2025-06-AnyKernel3.zip`（SHA-256
+  `e12b2930b8ec0914abbbc1f7fd74f87022214a00cd62039300f3564168298efe`）。已下载，等待用户
+  刷入后复测：Maple 仍通过、Duck “Multiple ART ... JIT cache backing inodes” 消失，并确认
+  app 读 `map_files` 无 jit-cache 条目、`numa_maps` 无 jit-cache file 路径。

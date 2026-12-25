@@ -53,7 +53,7 @@
 | 18 | 让 per-uid 隐藏失败可见 | `patch_susfs_upsert_result.py` | `susfs_sus_path_uid_upsert` 返回值链路 | `anchor ... matched 0 times` |
 | 19 | 应用侧可见性加固 | `patch_abk_app_vis.py` | `fs/susfs.c`、`fs/readdir.c` 的 `#endif // #ifdef CONFIG_KSU_SUSFS_SUS_PATH` 注释、`extern __attribute__((hot))` 声明、`fs/namei.c` | `readdir ... anchor not found` / `namei ... anchor not found` |
 | 20 | 未使用 cred 辅助函数 | `patch_susfs_unused_creds.py` | 上游有 `susfs_switch_to_ksu_domain()` / `susfs_restore_creds()` 但无 priority 配置时 | 编译报 `-Werror,-Wunused-function` |
-| 21 | 规范化 jit-cache 映射路径 | `patch_abk_maps_jit_filter.py` | `fs/proc/task_mmu.c` | `anchor ... matched 0 times` |
+| 21 | 规范化 jit-cache 映射路径/身份（含 map_files、numa_maps） | `patch_abk_maps_jit_filter.py` | `fs/proc/task_mmu.c`、`fs/proc/base.c` | `anchor ... matched 0 times` |
 
 > 1 是**合并补丁**：它取代了旧的 `patches/60_add_per_uid_sus_path.patch`、
 > `patch_susfs_hide_from_uid.py`、`patch_susfs_hidden_uid.py` 与
