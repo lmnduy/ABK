@@ -513,19 +513,24 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
 - 语义（已确认）：
   - 普通 app（含 W 应用自身、isolated helper）：可见 = 系统原有进程 + 全局白名单模板
     W（含 alwaysVisible）+ 自己；其余 app / root 驱动进程隐藏。
-  - 完整视图：uid < 10000；KernelSU allowlist；系统 / preinstalled app（`FLAG_SYSTEM`、
+  - 完整视图：uid < 10000；系统 / preinstalled app（`FLAG_SYSTEM`、
     `FLAG_UPDATED_SYSTEM_APP`、system / product / vendor / odm / cust / apex 来源或
-    `packagesShouldNotHide`）；已知 root 工具包（`SUSFS_SENSITIVE_PACKAGES`）只获得
-    完整视图，不作为可见进程暴露。
+    `packagesShouldNotHide`）；root app 只按 root 管理器授权判定（本 BakaSU / KernelSU
+    构建为 manager UID 或 `allow_su` allowlist 中的 UID，由内核
+    `__ksu_is_allow_uid_for_current()` 检查）。**不在内核或 HMA 中写死 HMA、Scene、
+    KSU 管理器等 root 工具包名列表**；未授权的 root 工具不获得完整视图。
   - root 驱动守护进程：uid < 10000 且可执行文件在 `/data`（或 comm 命中 root 关键字）
     一律隐藏；系统分区可执行文件和普通内核线程保留。
 - 实现：
   - HMA manager `SusfsSyncer` 新增 `proc_visible.txt`：`<flags>\t<uid>\t<pkg>`，flags
-    1=可见、2=仅完整视图（root 工具）、3=可见+完整（系统软件）；`ConfigManager`
-    新增 `whitelistPackages`（全局 W）。
-  - `device/susfs_sync.sh` 生成 kernel policy mode 6（`6|uid|flags`），并枚举非 stock
-    out-of-tree 模块，对普通 app UID（排除系统 / root / KSU allowlist）用 mode 1 隐藏
-    `/sys/module/<name>`。
+    1=可见（W + alwaysVisible）、3=可见+完整（系统软件）；不再输出 flags 2，也不再使用
+    `SUSFS_SENSITIVE_PACKAGES` 作为 proc 可见性来源。`ConfigManager` 新增
+    `whitelistPackages`（全局 W）。
+  - `device/susfs_sync.sh` 生成 kernel policy mode 6（`6|uid|flags`）时只接受 flags 1 / 3，
+    忽略 legacy flags 2（这样即使旧版 manager 写出 root 工具 flags 2，也不会获得完整
+    视图）；并枚举非 stock out-of-tree 模块，对普通 app UID（排除 flags 3 系统软件、
+    `/data/adb/ksu/.allowlist` 中的 KSU 授权应用，以及通过 `ksud debug package` 动态
+    解析的 KSU manager）用 mode 1 隐藏 `/sys/module/<name>`。
   - kernel `patch_abk_proc_visible.py` 在 `fs/susfs.c` 新增 UID 表和 mode 6 解析 / 提交；
     在 `proc_pid_readdir`、`proc_pid_lookup`、`proc_pid_permission` 接入过滤；用
     `/data` 的 s_dev 识别用户态 root daemon 的可执行文件。
@@ -545,9 +550,18 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
   `6.1.138-android14-11-g5929004f86ffc-ab10016290-4k`，AK3
   `work/chunqiu/abk_ak3_141/android14-6.1.138-2025-06-AnyKernel3.zip`（SHA-256
   `541344c435c43204e3a1fba32b982dfedee01e41c8e25c99e5a8ea9f2bd472f5`）。HMA run
-  `51540278232`（run 115，commit `b1d73c4`）成功。此前 run 140 因收窄 root comm
-  关键字（避免把 `android*` 等系统进程误判为 root）而取消并重编。设备当时离线，
-  尚未做刷入后的运行时验证；用户选择自行刷入。
+  `51540278232`（run 115，commit `b1d73c4`）成功；run 116 因继续修正 root 工具硬编码
+  而取消，最终 HMA run `51734845890`（run 117，commit `8b0cdb7`）成功，产物
+  `HMA-OSS-ZYGISK--8b0cdb7-release.zip`（SHA-256
+  `de3a9a39d271b88fb5786a01f4dbd21b5e7c07f72a4dcd8f83c1afad00812e6b`）和
+  `HMA-OSS--8b0cdb7-release.apk`（SHA-256
+  `f84ae8fef244e8ba5ea7180b8c0e422bfc5b7ade5f802202048f885786b8a5e9`）。此前 run 140
+  因收窄 root comm 关键字（避免把 `android*` 等系统进程误判为 root）而取消并重编。
+  设备当时离线，尚未做刷入后的运行时验证；用户选择自行刷入。
+- 2026-12-25 修正（用户指出 root 工具完整视图不能写死）：HMA manager 不再用
+  `SUSFS_SENSITIVE_PACKAGES` 生成 proc flags 2；sync 忽略 legacy flags 2 并动态解析
+  KSU manager；内核无需重编，AK3 仍是 run 141。新 HMA manager / module 必须配套安装
+  才能让旧 manager 不再写入 root 工具 flags 2。
 - 未包含在 run 141 AK3 内的后续小修补：`abk_proc_task_visible` 读取
   `task->real_parent` 时全程放到 RCU read lock 内，避免退出/重挂父进程竞态；只影响
   isolated 目标的分支，需下一次重编才进入内核二进制。
