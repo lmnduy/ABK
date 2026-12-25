@@ -19,20 +19,27 @@ Background (2026-12-01):
     "memory mapping visibility mismatch".
 
     Instead of dropping the rows, keep every VMA row and only replace the displayed file name for
-    app-uid readers with a benign ART code-cache alias:
+    app-uid readers with a known anonymous ART code-cache name:
 
-        /memfd:jit-zygote-cache (deleted)
+        [anon:dalvik-jit-code-cache]
 
-    The address range, permissions, pgoff, dev and inode stay exactly as the real VMA.  For the
-    avoiding-detection matching in DuckDetector:
-      * its vmap probe looks for the literal substring "jit-cache"; "jit-zygote-cache" does not
-        contain it, so multiple executable inodes no longer produce JIT cache drift;
-      * its memory feature accepts "/memfd:jit-zygote-cache" as a benign ART code cache path.
-    Maple's own ART baseline list (`W4.a`) and known-memfd list (`L6.g`) both include
-    jit-zygote-cache as well, so it is not treated as an unknown executable memfd there either.
-    Maple sees a mapped, readable range (no gap).  The real VMA, file and inode are untouched;
-    only the displayed path is normalized.  system_server, kernel threads, root readers and
-    KernelSU-allowlisted apps keep the real view.
+    Why this exact alias (tested against Maple 3.9.0 and DuckDetector 43d5693):
+      * Maple 3.9 `W4.c()` strips `[anon:`/`]` and checks `W4.a`, which contains
+        `dalvik-jit-code-cache`; `L6.g()` also includes `[anon:dalvik-jit-code-cache]`.  Maple
+        therefore treats the row as a known ART JIT baseline and sees no readable mapping gap.
+      * DuckDetector 43d5693 `legacy_map_identity_detector.cpp::classify_cache()` recognizes only
+        concrete `/memfd:...`/`/dev/ashmem/...` app/zygote names; this anonymous ART name returns
+        kNone, so multiple backing inodes no longer become `Multiple ART app/zygote JIT cache
+        backing inodes`.  The earlier `/memfd:jit-zygote-cache` alias failed this check.
+      * Duck `core/native/.../self_art_method_integrity.cpp` lists
+        `[anon:dalvik-jit-code-cache]` as a valid JIT cache name; its `maps_reader.cpp` and
+        `MemoryExecutableMapsAuditProbe` also accept it as benign ART code cache.
+      * Duck `vmap_probe.cpp` still looks for the literal substring `jit-cache`;
+        `dalvik-jit-code-cache` does not contain it.
+
+    The address range, permissions, pgoff, dev and inode stay exactly as the real VMA.  The
+    real VMA/file/inode is untouched; only the displayed path is normalized.  system_server,
+    kernel threads, root readers and KernelSU-allowlisted apps keep the real view.
 
 Touched file: fs/proc/task_mmu.c.  Re-running is a no-op; missing anchors abort with exit code 2.
 """
@@ -65,8 +72,10 @@ HELPER = (
     " * path for ordinary app readers to a benign ART code-cache alias instead of dropping the VMA.\n"
     " * Dropping the VMA leaves readable holes in /proc/self/maps that Maple's map-gap-readability\n"
     " * probe reports; keeping the row preserves the address range.  The displayed alias is\n"
-    " * jit-zygote-cache, which is in Maple's ART baseline list and is not the literal jit-cache\n"
-    " * substring that Duck's vmap probe counts.  The real VMA/file/inode is not modified.\n"
+    " * [anon:dalvik-jit-code-cache]: Maple's W4.a/L6.g baseline accepts it, Duck's\n"
+    " * legacy_map_identity_detector does not group this anonymous name as memfd app/zygote,\n"
+    " * and Duck's self_art_method_integrity recognizes the exact anonymous ART cache name.\n"
+    " * The real VMA/file/inode is not modified.\n"
     " * system_server, kernel threads, root readers and KernelSU-allowlisted apps keep the real path.\n"
     " */\n"
     "static inline bool abk_maps_jit_alias_vma(struct vm_area_struct *vma)\n"
@@ -102,7 +111,7 @@ PATH_NEW = (
     "\tif (file) {\n"
     "\t\tseq_pad(m, ' ');\n"
     "\t\tif (abk_maps_jit_alias_vma(vma))\n"
-    "\t\t\tseq_puts(m, \"/memfd:jit-zygote-cache (deleted)\");\n"
+    "\t\t\tseq_puts(m, \"[anon:dalvik-jit-code-cache]\");\n"
     "\t\telse\n"
     "\t\t\tseq_file_path(m, file, \"\\n\");\n"
     "\t\tgoto done;\n"
@@ -155,15 +164,15 @@ def main():
         die("verification failed: helper definition missing")
     if text.count("if (abk_maps_jit_alias_vma(vma))") != 1:
         die("verification failed: expected exactly one alias call site")
-    if text.count("/memfd:jit-zygote-cache (deleted)") != 1:
-        die("verification failed: benign jit-zygote-cache alias missing")
+    if text.count('seq_puts(m, "[anon:dalvik-jit-code-cache]");') != 1:
+        die("verification failed: anonymous ART jit-code-cache alias missing")
     if "abk_maps_hide_vma" in text:
         die("verification failed: old hide helper still present")
 
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
     print("[patch] " + REL_SRC + " (app-uid readers see jit-cache ranges under benign "
-          "jit-zygote-cache alias; rows stay mapped)")
+          "anonymous dalvik-jit-code-cache alias; rows stay mapped)")
     return 0
 
 
