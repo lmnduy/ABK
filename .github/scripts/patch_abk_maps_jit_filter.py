@@ -21,13 +21,15 @@ Background (2026-12-01):
     Instead of dropping the rows, keep every VMA row and only replace the displayed file name for
     app-uid readers with a benign ART code-cache alias:
 
-        /memfd:jit-code-cache (deleted)
+        /memfd:jit-zygote-cache (deleted)
 
     The address range, permissions, pgoff, dev and inode stay exactly as the real VMA.  For the
     avoiding-detection matching in DuckDetector:
-      * its vmap probe looks for the literal substring "jit-cache"; "jit-code-cache" does not
+      * its vmap probe looks for the literal substring "jit-cache"; "jit-zygote-cache" does not
         contain it, so multiple executable inodes no longer produce JIT cache drift;
-      * its memory feature accepts "/memfd:jit-code-cache" as a benign ART code cache path.
+      * its memory feature accepts "/memfd:jit-zygote-cache" as a benign ART code cache path.
+    Maple's own ART baseline list (`W4.a`) and known-memfd list (`L6.g`) both include
+    jit-zygote-cache as well, so it is not treated as an unknown executable memfd there either.
     Maple sees a mapped, readable range (no gap).  The real VMA, file and inode are untouched;
     only the displayed path is normalized.  system_server, kernel threads, root readers and
     KernelSU-allowlisted apps keep the real view.
@@ -62,9 +64,10 @@ HELPER = (
     " * that also runs an injected dex exposes more than one jit-cache inode.  Normalize the displayed\n"
     " * path for ordinary app readers to a benign ART code-cache alias instead of dropping the VMA.\n"
     " * Dropping the VMA leaves readable holes in /proc/self/maps that Maple's map-gap-readability\n"
-    " * probe reports; keeping the row preserves the address range.  The real VMA/file/inode is not\n"
-    " * modified.  system_server, kernel threads, root readers and KernelSU-allowlisted apps keep\n"
-    " * the real path.\n"
+    " * probe reports; keeping the row preserves the address range.  The displayed alias is\n"
+    " * jit-zygote-cache, which is in Maple's ART baseline list and is not the literal jit-cache\n"
+    " * substring that Duck's vmap probe counts.  The real VMA/file/inode is not modified.\n"
+    " * system_server, kernel threads, root readers and KernelSU-allowlisted apps keep the real path.\n"
     " */\n"
     "static inline bool abk_maps_jit_alias_vma(struct vm_area_struct *vma)\n"
     "{\n"
@@ -99,7 +102,7 @@ PATH_NEW = (
     "\tif (file) {\n"
     "\t\tseq_pad(m, ' ');\n"
     "\t\tif (abk_maps_jit_alias_vma(vma))\n"
-    "\t\t\tseq_puts(m, \"/memfd:jit-code-cache (deleted)\");\n"
+    "\t\t\tseq_puts(m, \"/memfd:jit-zygote-cache (deleted)\");\n"
     "\t\telse\n"
     "\t\t\tseq_file_path(m, file, \"\\n\");\n"
     "\t\tgoto done;\n"
@@ -152,15 +155,15 @@ def main():
         die("verification failed: helper definition missing")
     if text.count("if (abk_maps_jit_alias_vma(vma))") != 1:
         die("verification failed: expected exactly one alias call site")
-    if text.count("/memfd:jit-code-cache (deleted)") != 1:
-        die("verification failed: benign jit-code-cache alias missing")
+    if text.count("/memfd:jit-zygote-cache (deleted)") != 1:
+        die("verification failed: benign jit-zygote-cache alias missing")
     if "abk_maps_hide_vma" in text:
         die("verification failed: old hide helper still present")
 
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
     print("[patch] " + REL_SRC + " (app-uid readers see jit-cache ranges under benign "
-          "jit-code-cache alias; rows stay mapped)")
+          "jit-zygote-cache alias; rows stay mapped)")
     return 0
 
 
