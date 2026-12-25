@@ -64,13 +64,21 @@ proc sysfs configfs bpf tracefs debugfs fuse fuseblk overlay
 `/data/adb`（f2fs）、`/system`（erofs）——app 视角全不可见，root 视角全可见；
 其中挂载点属主是 `shell` 的那个按判据**不隐藏**，说明规则精确而不是粗暴屏蔽整个 `/dev`。
 
-## 4. jit-cache 映射过滤（`patch_abk_maps_jit_filter.py`）
+## 4. jit-cache 映射规范化（`patch_abk_maps_jit_filter.py`）
 
-`/proc/<pid>/maps`、`smaps` 对普通 app uid 隐藏 ART 的 `jit-cache` VMA：注入 dex 的进程会
-暴露多个 jit-cache inode，检测器把它读成 “JIT cache drift”。只影响列表输出，映射本身不动。
+`/proc/<pid>/maps`、`smaps` 对普通 app uid **不再删除** ART 的 `jit-cache` VMA 行，而是保留
+同一 VMA 的地址范围、权限、pgoff、dev、inode，仅把显示路径改为
+`/memfd:jit-zygote-cache (deleted)`：
 
-门控与第 1–3 条一致：`uid < 10000`、ksu 域、以及 **KSU allowlist 里的应用**保留完整视图，
-只有未被授权的普通 app uid 才过滤。
+- 旧实现整行跳过 jit-cache VMA，会在 maps 中留下 64MB（r--s + r-xs）可读空洞；Maple 3.9 的
+  `ace_map_gap_readability` 按 5MB 步长采样并直接读取空隙地址，会报“内存映射可见性异常”。
+- `jit-zygote-cache` 属于 Maple 自己的 ART code-cache 基线（`W4.a`、`L6.g`），也是 Duck
+  `maps_reader.cpp` 认可的 benign ART code cache；它不包含 Duck `vmap_probe.cpp` 统计的
+  字面子串 `jit-cache`，因此不会回归 “JIT cache drift”。
+- 真实 VMA、file、inode 均不修改；只影响 app-uid reader 的路径显示。
+
+门控：`uid < 10000` 和 **KSU allowlist 里的应用**保留真实 `jit-cache` 路径，其余 app uid
+（含 isolated helper）使用 `jit-zygote-cache` 别名。
 
 ## 5. SELinux 上下文隐藏（`patch_abk_selinux_ctx_hide.py`）
 
@@ -285,7 +293,7 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
 - **修复**：新增 `patch_abk_selinux_ctx_hide.py`，在 `selinux_inode_setxattr()` 里对 app uid
   的上述类型前缀直接返回 `-EINVAL`（在 relabelfrom/relabelto AVC 之前）；stock 上下文保持
   EACCES，`CAP_MAC_ADMIN` 与 KSU allowlist 应用保留原生路径。
-- **补全**：`patch_abk_maps_jit_filter.py` 的 jit-cache 过滤也加入
+- **补全**：`patch_abk_maps_jit_filter.py` 的 jit-cache 路径规范化也加入
   `__ksu_is_allow_uid_for_current()` 豁免，root 应用在 `/proc/<pid>/maps` 与 SELinux
   重打标签两条路径上都拿到完整视图。
 - **验证**：提交 `f4399bf`（SELinux 修复，run `49221471492`）后 Duck 的 SELinux 卡片恢复正常；
@@ -610,3 +618,28 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
   `kernel applied 3306 policy entries`、`SUSFS_SYNC_OK`；之后 policy 3306 行、mode6
   300 行，过滤生效。当前 sync 脚本仍无锁，后续同步应避免与开机 120s 同步并发
   （此项未改代码）。
+
+### 2026-12-25 Maple `ace_map_gap_readability`
+
+- Maple 3.9.0（versionCode 91）Game Detection 截图：全部 370 / 危险 1 / 可疑 0 / 完美 369；
+  唯一危险为 “检测到内存映射可见性异常” (`ace_map_gap_readability`)。
+- 截图证据地址：`0xab758000`、`0xabc58000`、`0xac158000`、`0xac658000`、`0xacb58000`，
+  以 0x500000（5MB）为步长，全部位于 root 视图的
+  `ab758000-ad758000 r--s /memfd:jit-cache` 区间内（其后
+  `ad758000-af758000 r-xs /memfd:jit-cache` 同一 memfd）。
+- **根因**：旧 `patch_abk_maps_jit_filter.py` 对 app-uid 整行跳过 jit-cache VMA，maps 中
+  留下 64MB 可读空洞；Maple 在空隙按 5MB 采样并直接读取，报告 5 个地址。VMA 本身仍存在
+  且可读，不是内存损坏。`run-as com.abk.ioprobe cat /proc/self/maps` 中 jit-cache 行数
+  为 0，而 root 视图有 22 行，证实是显示层过滤造成的。
+- **修复**：提交 `3cbcadf` 不再删除 VMA 行，`show_map_vma()` 仅对普通 app uid 将 jit-cache
+  的显示路径改为 `/memfd:jit-zygote-cache (deleted)`；地址、权限、pgoff、dev、inode 原样
+  保留。`jit-zygote-cache` 在 Maple 的 `W4.a`/`L6.g` ART 基线中，且不含 Duck
+  `vmap_probe.cpp` 统计的字面量 `jit-cache`；Duck `maps_reader.cpp` 也将其视作 benign ART
+  code cache。root、uid<10000 与 KSU allowlist 应用保留真实 `jit-cache` 路径。
+- 初版别名 `jit-code-cache`（run 143，commit 2791aea）被取消：Maple `W4.c()` 把
+  `/memfd:...` 归一化为成员名后必须命中 `W4.a`，`jit-code-cache` 不是其基线名字。
+- ABK run 144（commit 3cbcadf）成功：内核版本
+  `6.1.138-android14-11-g5929004f86ffc-ab10019854-4k`；AK3
+  `work/chunqiu/abk_ak3_144/android14-6.1.138-2025-06-AnyKernel3.zip`（SHA-256
+  `c6089caf1a9fc83c2d99b8936bf106edb7f34496f98aac793954a4f17dc72f2c`）。已下载，等待用户
+  刷入后复测 Maple 无该危险、Duck 无 JIT cache drift；当前尚未做刷入后的运行时验证。

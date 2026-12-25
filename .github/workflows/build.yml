@@ -7068,7 +7068,7 @@ jobs:
                      "$KERNEL_ROOT/arch/arm64/configs" 2>/dev/null); do
             echo "[ABK] USER_NS enabled in $f"
           done
-      - name: 隐藏 jit-cache 映射 (ABK)
+      - name: 规范化 jit-cache 映射 (ABK)
         if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
         working-directory: ${{ env.KERNEL_ROOT }}
         run: |
