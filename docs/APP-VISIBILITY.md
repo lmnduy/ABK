@@ -601,7 +601,9 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
   `No such file or directory`，同一调用者 `stat /proc/1` 成功；`stat /proc/1603/status`
   也为 `No such file or directory`。ioprobe isolated helper `tops=1087 pids=978`
   （root 1106/997），`PROC hiddenHits=[]`；run-as 模块路径测试仍 bootinfo/debug_ext/
-  swinfo 隐藏、scene_swappiness 可见。
+  swinfo 隐藏、scene_swappiness 可见。诊断结束前再次串行同步：`kernel applied 3306
+  policy entries`、`SUSFS_SYNC_OK`，policy 3306 行 / mode6 300 行；root 872 pids，
+  HMA/KSU manager/系统软件 872，微信 849、普通 UID10346 851；隐藏 stat 仍 ENOENT。
 - **同步并发**：初始 `policy.tsv` 为 4743 行 / unique 3294，mode6 600 行（300×2）；
   manager sync 与 boot sync 同时写 policy 文件导致重复，且当时 /proc 过滤尚未生效。
   在没有并发的情况下执行 `sh /data/adb/hma_susfs/sync.sh`：
