@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""ABK: normalize ART jit-cache VMAs in app-uid readers of /proc/<pid>/maps and smaps.
+"""ABK: normalize ART jit-cache VMAs for app-uid readers across proc map views.
 
 Usage:
     patch_abk_maps_jit_filter.py <kernel_root>
@@ -42,10 +42,19 @@ Background (2026-12-01):
         nonzero-inode contradiction altogether.
 
     The address range and permissions stay real; the real VMA/file/inode is untouched.  Only
-    the displayed row is normalized.  system_server, kernel threads, root readers and
-    KernelSU-allowlisted apps keep the real view.
+    the displayed rows are normalized.  For the same app-uid readers:
+      * `/proc/<pid>/map_files` entries for the aliased VMA are hidden in readdir, lookup,
+        revalidate and get_link; an anonymous named VMA normally has no map_files symlink and
+        therefore cannot expose the real jit-cache path/inode through that interface.
+      * `/proc/<pid>/numa_maps` omits the `file=` path for the aliased VMA, matching a normal
+        anonymous mapping.
+    The header identity zeroing is anchored at the main header start (`}` + `start =
+    vma->vm_start;`), not at VMA_PAD_START/show_vma_header_prefix signatures, so the patch is
+    independent of those tree-specific signatures.  system_server, kernel threads, root readers
+    and KernelSU-allowlisted apps keep the real view everywhere.
 
-Touched file: fs/proc/task_mmu.c.  Re-running is a no-op; missing anchors abort with exit code 2.
+Touched files: fs/proc/task_mmu.c and fs/proc/base.c.  Re-running is a no-op; missing anchors
+abort with exit code 2.
 """
 import os
 import sys
@@ -83,7 +92,7 @@ HELPER = (
     " * modified.\n"
     " * system_server, kernel threads, root readers and KernelSU-allowlisted apps keep the real path.\n"
     " */\n"
-    "static inline bool abk_maps_jit_alias_vma(struct vm_area_struct *vma)\n"
+    "bool abk_maps_jit_alias_vma(struct vm_area_struct *vma)\n"
     "{\n"
     "\tconst struct dentry *dentry;\n"
     "\tuid_t uid = current_uid().val;\n"
@@ -123,18 +132,13 @@ PATH_NEW = (
     "\t}\n"
 )
 
-HEADER_OLD = (
-    "\tstart = vma->vm_start;\n"
-    "\tend = VMA_PAD_START(vma);\n"
-    "\tshow_vma_header_prefix(m, start, end, flags, pgoff, dev, ino);\n"
-    "\n"
-    "\t/*\n"
-    "\t * Print the dentry name for named mappings, and a\n"
-    "\t * special [heap] marker for the heap:\n"
-    "\t */\n"
-)
+# This anchor stops at the main header start and deliberately does not mention
+# VMA_PAD_START or show_vma_header_prefix: their signatures vary between trees.
+ZERO_OLD = "\t}\n\n\tstart = vma->vm_start;\n"
 
-HEADER_NEW = (
+ZERO_NEW = (
+    "\t}\n"
+    "\n"
     "\tif (abk_maps_jit_alias_vma(vma)) {\n"
     "\t\t/* A normal anonymous ART cache has no memfd backing identity. */\n"
     "\t\tdev = 0;\n"
@@ -143,13 +147,63 @@ HEADER_NEW = (
     "\t}\n"
     "\n"
     "\tstart = vma->vm_start;\n"
-    "\tend = VMA_PAD_START(vma);\n"
-    "\tshow_vma_header_prefix(m, start, end, flags, pgoff, dev, ino);\n"
+)
+
+REL_BASE = os.path.join("fs", "proc", "base.c")
+BASE_INCLUDE_ANCHOR = "#include <linux/mm.h>\n"
+BASE_INCLUDE_ADD = (
+    BASE_INCLUDE_ANCHOR
+    + "extern bool abk_maps_jit_alias_vma(struct vm_area_struct *vma); /* ABK "
+    + MARKER + " */\n"
+)
+BASE_DREVALIDATE_OLD = (
+    "\t\t\texact_vma_exists = !!find_exact_vma(mm, vm_start,\n"
+    "\t\t\t\t\t\t\t    vm_end);\n"
+)
+BASE_DREVALIDATE_NEW = (
+    "\t\t\t{\n"
+    "\t\t\t\tstruct vm_area_struct *vma = find_exact_vma(mm, vm_start,\n"
+    "\t\t\t\t\t\t\t     vm_end);\n"
     "\n"
-    "\t/*\n"
-    "\t * Print the dentry name for named mappings, and a\n"
-    "\t * special [heap] marker for the heap:\n"
-    "\t */\n"
+    "\t\t\t\texact_vma_exists = vma && !abk_maps_jit_alias_vma(vma);\n"
+    "\t\t\t}\n"
+)
+BASE_GETLINK_OLD = "\tif (vma && vma->vm_file) {\n"
+BASE_GETLINK_NEW = "\tif (vma && vma->vm_file && !abk_maps_jit_alias_vma(vma)) {\n"
+BASE_LOOKUP_OLD = (
+    "\tif (vma->vm_file)\n"
+    "\t\tresult = proc_map_files_instantiate(dentry, task,\n"
+    "\t\t\t\t(void *)(unsigned long)vma->vm_file->f_mode);\n"
+)
+BASE_LOOKUP_NEW = (
+    "\tif (vma->vm_file && !abk_maps_jit_alias_vma(vma))\n"
+    "\t\tresult = proc_map_files_instantiate(dentry, task,\n"
+    "\t\t\t\t(void *)(unsigned long)vma->vm_file->f_mode);\n"
+)
+BASE_READDIR_OLD = (
+    "\tfor_each_vma(vmi, vma) {\n"
+    "\t\tif (!vma->vm_file)\n"
+    "\t\t\tcontinue;\n"
+)
+BASE_READDIR_NEW = (
+    BASE_READDIR_OLD
+    + "\t\tif (abk_maps_jit_alias_vma(vma))\n"
+    "\t\t\tcontinue;\n"
+)
+
+NUMA_OLD = (
+    "\tif (file) {\n"
+    "\t\tseq_puts(m, \" file=\");\n"
+    "\t\tseq_file_path(m, file, \"\\n\\t= \");\n"
+    "\t} else if (vma->vm_start <= mm->brk && vma->vm_end >= mm->start_brk) {\n"
+)
+NUMA_NEW = (
+    "\tif (file) {\n"
+    "\t\tif (!abk_maps_jit_alias_vma(vma)) {\n"
+    "\t\t\tseq_puts(m, \" file=\");\n"
+    "\t\t\tseq_file_path(m, file, \"\\n\\t= \");\n"
+    "\t\t}\n"
+    "\t} else if (vma->vm_start <= mm->brk && vma->vm_end >= mm->start_brk) {\n"
 )
 
 
@@ -158,12 +212,12 @@ def die(msg):
     sys.exit(2)
 
 
-def resolve(root):
+def resolve(root, rel=REL_SRC):
     for base in (os.path.join(root, "common"), root):
-        p = os.path.join(base, REL_SRC)
+        p = os.path.join(base, rel)
         if os.path.isfile(p):
             return p
-    die("expected file not found: " + REL_SRC + " (looked in <root>/common and <root>)")
+    die("expected file not found: " + rel + " (looked in <root>/common and <root>)")
 
 
 def main():
@@ -171,32 +225,58 @@ def main():
         sys.stderr.write("usage: patch_abk_maps_jit_filter.py <kernel_root>\n")
         return 2
     path = resolve(sys.argv[1])
+    base_path = resolve(sys.argv[1], REL_BASE)
     with open(path, "r", encoding="utf-8", newline="") as fh:
         text = fh.read()
+    with open(base_path, "r", encoding="utf-8", newline="") as fh:
+        base_text = fh.read()
 
-    if MARKER in text:
-        print("[skip] " + REL_SRC + " (already patched)")
+    if MARKER in text and MARKER in base_text:
+        print("[skip] " + REL_SRC + " + " + REL_BASE + " (already patched)")
         return 0
+    if MARKER in text or MARKER in base_text:
+        die("partial ABK maps filter state: " + REL_SRC + " / " + REL_BASE)
 
     for anchor, label in (
         (INCLUDE_ANCHOR, "#include <trace/hooks/mm.h>"),
         (FN_ANCHOR, "show_map_vma definition"),
         (PATH_OLD, "show_map_vma file path block"),
-        (HEADER_OLD, "show_map_vma header block"),
+        (ZERO_OLD, "show_map_vma main header start"),
+        (NUMA_OLD, "show_numa_map file path block"),
     ):
         if text.count(anchor) != 1:
             die("anchor '%s' matched %d times (expected 1) in %s"
                 % (label, text.count(anchor), path))
 
+    for anchor, label in (
+        (BASE_INCLUDE_ANCHOR, "#include <linux/mm.h>"),
+        (BASE_DREVALIDATE_OLD, "map_files_d_revalidate exact_vma lookup"),
+        (BASE_GETLINK_OLD, "map_files_get_link vma/file guard"),
+        (BASE_LOOKUP_OLD, "proc_map_files_lookup instantiate guard"),
+        (BASE_READDIR_OLD, "proc_map_files_readdir vma loop"),
+    ):
+        if base_text.count(anchor) != 1:
+            die("anchor '%s' matched %d times (expected 1) in %s"
+                % (label, base_text.count(anchor), base_path))
+
     if "abk_maps_hide_vma" in text or "abk_maps_jit_alias_vma" in text:
         die("stale/partial ABK maps filter found in " + path)
+    if "abk_maps_jit_alias_vma" in base_text or "abk_maps_hide_vma" in base_text:
+        die("stale/partial ABK maps filter found in " + base_path)
 
     text = text.replace(INCLUDE_ANCHOR, INCLUDE_ADD, 1)
     text = text.replace(FN_ANCHOR, HELPER + FN_ANCHOR, 1)
     text = text.replace(PATH_OLD, PATH_NEW, 1)
-    text = text.replace(HEADER_OLD, HEADER_NEW, 1)
+    text = text.replace(ZERO_OLD, ZERO_NEW, 1)
+    text = text.replace(NUMA_OLD, NUMA_NEW, 1)
 
-    if text.count("static inline bool abk_maps_jit_alias_vma") != 1:
+    base_text = base_text.replace(BASE_INCLUDE_ANCHOR, BASE_INCLUDE_ADD, 1)
+    base_text = base_text.replace(BASE_DREVALIDATE_OLD, BASE_DREVALIDATE_NEW, 1)
+    base_text = base_text.replace(BASE_GETLINK_OLD, BASE_GETLINK_NEW, 1)
+    base_text = base_text.replace(BASE_LOOKUP_OLD, BASE_LOOKUP_NEW, 1)
+    base_text = base_text.replace(BASE_READDIR_OLD, BASE_READDIR_NEW, 1)
+
+    if text.count("bool abk_maps_jit_alias_vma(struct vm_area_struct *vma)") != 1:
         die("verification failed: helper definition missing")
     if text.count("if (abk_maps_jit_alias_vma(vma))") != 2:
         die("verification failed: expected two alias call sites")
@@ -204,13 +284,24 @@ def main():
         die("verification failed: anonymous identity zeroing missing")
     if text.count('seq_puts(m, "[anon:dalvik-jit-code-cache]");') != 1:
         die("verification failed: anonymous ART jit-code-cache alias missing")
+    if text.count("if (!abk_maps_jit_alias_vma(vma))") != 1:
+        die("verification failed: numa_maps file path suppression missing")
     if "abk_maps_hide_vma" in text:
         die("verification failed: old hide helper still present")
 
+    if base_text.count("extern bool abk_maps_jit_alias_vma") != 1:
+        die("verification failed: base.c extern declaration missing")
+    if base_text.count("!abk_maps_jit_alias_vma(vma)") != 3:
+        die("verification failed: map_files hide guards missing")
+    if base_text.count("if (abk_maps_jit_alias_vma(vma))") != 1:
+        die("verification failed: map_files readdir skip missing")
+
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
-    print("[patch] " + REL_SRC + " (app-uid readers see jit-cache ranges under benign "
-          "anonymous dalvik-jit-code-cache alias; rows stay mapped)")
+    with open(base_path, "w", encoding="utf-8", newline="") as fh:
+        fh.write(base_text)
+    print("[patch] " + REL_SRC + " + " + REL_BASE + " (jit-cache rows normalized to "
+          "[anon:dalvik-jit-code-cache] with inode=0, map_files hidden for app readers)")
     return 0
 
 
