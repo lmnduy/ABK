@@ -560,8 +560,51 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
   设备当时离线，尚未做刷入后的运行时验证；用户选择自行刷入。
 - 2026-12-25 修正（用户指出 root 工具完整视图不能写死）：HMA manager 不再用
   `SUSFS_SENSITIVE_PACKAGES` 生成 proc flags 2；sync 忽略 legacy flags 2 并动态解析
-  KSU manager；内核无需重编，AK3 仍是 run 141。新 HMA manager / module 必须配套安装
-  才能让旧 manager 不再写入 root 工具 flags 2。
+  KSU manager；该修正本身不需重编内核（后续 run 142 是为独立的 `pid_getattr` 修复）。
+  新 HMA manager / module 必须配套安装才能让旧 manager 不再写入 root 工具 flags 2。
+- run 142（commit `1795586`）成功；产物内核版本
+  `6.1.138-android14-11-g5929004f86ffc-ab10007059-4k`，AK3
+  `work/chunqiu/abk_ak3_142/android14-6.1.138-2025-06-AnyKernel3.zip`（SHA-256
+  `cb991e398845c62ccb870540682be747f4dcd805a0893b834c833bd07386b1f2`）。包含
+  `task->real_parent` 的 RCU 读取修补，以及下述 `pid_getattr` cached-dentry 修补。
 - 未包含在 run 141 AK3 内的后续小修补：`abk_proc_task_visible` 读取
   `task->real_parent` 时全程放到 RCU read lock 内，避免退出/重挂父进程竞态；只影响
-  isolated 目标的分支，需下一次重编才进入内核二进制。
+  isolated 目标的分支，run 142 已包含。
+
+### 2026-12-25 现场诊断（run 141 + HMA 8b0cdb7）
+
+- 设备实际状态：内核 `...ab10016290-4k`（run 141）、manager `-8b0cdb7`、module
+  `-8b0cdb7`；`proc_visible.txt` 300 行 = flags 1 20 行 + flags 3 280 行，**无 flags 2**。
+  HMA、Scene、KSU manager、Duck/Chunqiu/Maple 均不在 proc_visible.txt 中。
+- KSU 授权实测（`su -G 3009 <uid> ls /proc`；root UID0 当时为 885 pids）：
+  - HMA UID 10325（KSU allowlist）885 pids → 完整视图；
+  - KSU manager UID 10343（manager UID）885–887 pids → 完整视图；
+  - 系统软件示例 UID 10001（flags 3）885 pids → 完整视图；
+  - W 应用微信 UID 10279 862 pids、普通应用 UID 10346 864 pids、isolated UID 99000
+    862 pids → 过滤视图。
+- ioprobe isolated helper：过滤前 `PROC_LIST tops=1107 pids=997`；串行重同步后
+  `tops=965 pids=855`（复测 969/859），`PROC hiddenHits=[]`。
+- 模块路径（run-as UID 10346，`runas_app` 域）：`/sys/module/bootinfo`、`debug_ext`、
+  `swinfo` → HIDDEN；`/sys/module/scene_swappiness` → EXISTS。root 可看到全部；
+  `.exempt_uids` 含 HMA/Scene/KSU manager/MT，`.filtered_uids` 含 Duck/ioprobe。
+  `.ksu_packages` 含通过 `ksud debug package` 动态解析的 `com.resukisu.resukisu`。
+- Duck Detector：27 秒，0 危险 / 2 警告 / 22 就绪；无 attach/Mismatched 回归。
+- **发现并修复的漏洞**：run 141 中隐藏 PID 的目录 dentry 被缓存后，普通 UID 10346
+  直接 `stat /proc/1606` 仍成功（`ls /proc` 与 `/proc/1606/status` 已隐藏）；原因
+  `pid_getattr()` 只做原始 hidepid 检查，没有接入 ABK 可见性检查。提交 `1795586`
+  将 `pid_getattr` 改为先取 task ref，再复用 `abk_proc_task_visible()`，隐藏时返回
+  `-ENOENT`；ABK run 142 成功。
+- **run 142 实测**（用户已刷入，uname `...ab10007059-4k`）：HMA/manager/module
+  `-8b0cdb7`，过滤生效时 root 997 pids；HMA UID10325=997、KSU manager UID10343=997、
+  系统软件 UID10001=997（完整）；微信 UID10279=976、普通 UID10346=980、isolated
+  UID99000=974（过滤）。`su -G 3009 10346 stat /proc/1603`（zn-daemon）返回
+  `No such file or directory`，同一调用者 `stat /proc/1` 成功；`stat /proc/1603/status`
+  也为 `No such file or directory`。ioprobe isolated helper `tops=1087 pids=978`
+  （root 1106/997），`PROC hiddenHits=[]`；run-as 模块路径测试仍 bootinfo/debug_ext/
+  swinfo 隐藏、scene_swappiness 可见。
+- **同步并发**：初始 `policy.tsv` 为 4743 行 / unique 3294，mode6 600 行（300×2）；
+  manager sync 与 boot sync 同时写 policy 文件导致重复，且当时 /proc 过滤尚未生效。
+  在没有并发的情况下执行 `sh /data/adb/hma_susfs/sync.sh`：
+  `kernel applied 3306 policy entries`、`SUSFS_SYNC_OK`；之后 policy 3306 行、mode6
+  300 行，过滤生效。当前 sync 脚本仍无锁，后续同步应避免与开机 120s 同步并发
+  （此项未改代码）。
