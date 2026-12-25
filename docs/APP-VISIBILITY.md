@@ -677,9 +677,14 @@ system_server 侧部分服务看到的 sender UID 是 target UID；两者不能�
   Maple 通过，Duck 多 inode 回归见上。
 - run 145（commit `c3b2160`，仅 anon 名称）在加入 inode/dev/pgoff 归零前取消；
   run 146（commit `3c5a697`，仅归零）在加入 map_files/numa 覆盖前取消；
-  **ABK run 147（commit `126fa24`）成功**：内核
+  **ABK run 147（commit `126fa24`）成功并被用户刷入，用户确认问题解决**：内核
   `6.1.138-android14-11-g5929004f86ffc-ab10005279-4k`；AK3
   `work/chunqiu/abk_ak3_147/android14-6.1.138-2025-06-AnyKernel3.zip`（SHA-256
-  `e12b2930b8ec0914abbbc1f7fd74f87022214a00cd62039300f3564168298efe`）。已下载，等待用户
-  刷入后复测：Maple 仍通过、Duck “Multiple ART ... JIT cache backing inodes” 消失，并确认
-  app 读 `map_files` 无 jit-cache 条目、`numa_maps` 无 jit-cache file 路径。
+  `e12b2930b8ec0914abbbc1f7fd74f87022214a00cd62039300f3564168298efe`）。
+  - Maple：`ace_map_gap_readability` 通过。
+  - Duck：`Multiple ART ... JIT cache backing inodes` 不再出现。
+  - 普通 app 视角：maps/smaps 的 alias 行 `inode/dev/pgoff` 均为 0；`map_files` 无
+    jit-cache 条目；`numa_maps` 无 jit-cache file 路径。
+- **状态：2026-12-25 收工。** run 147 是本次最终内核（AK3 见上）。HMA manager/module
+  仍为 `-8b0cdb7`（run 117），无需再改。已知非阻断项：HMA sync 脚本无并发锁，避免在
+  开机 120 秒同步期间同时手动同步；本次已验证状态为串行同步后的正常状态。
