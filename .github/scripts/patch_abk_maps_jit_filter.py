@@ -1,22 +1,36 @@
 #!/usr/bin/env python3
-"""ABK: hide ART jit-cache VMAs from app-uid readers of /proc/<pid>/maps and smaps.
+"""ABK: normalize ART jit-cache VMAs in app-uid readers of /proc/<pid>/maps and smaps.
 
 Usage:
     patch_abk_maps_jit_filter.py <kernel_root>
 
-Problem (2026-12-01):
+Background (2026-12-01):
 
-    ART gives every loaded dex its own executable jit-cache memfd.  A process that only runs the
-    APK has one; a process with an injected second dex (the Zygisk module's classes.dex, needed for
-    the app-side ServiceManager.listServices filter) exposes two or three, and Duck Detector's
-    vmap_probe reports "JIT cache drift" whenever the executable jit-cache mappings carry more than
-    one distinct inode.
+    ART gives every loaded dex its own executable jit-cache memfd.  A process that also runs an
+    injected dex (the Zygisk module's classes.dex, needed for the app-side
+    ServiceManager.listServices filter) exposes more than one jit-cache inode, and Duck Detector's
+    vmap_probe reports "JIT cache drift" when the executable jit-cache mappings carry more than one
+    distinct inode.
 
-    The mapping itself is legitimate and must stay (it holds compiled code), so this filters only
-    the listing: show_map()/show_smap() skip VMAs whose backing file is named jit-cache.  This
-    applies to every ordinary app (uid >= 10000), not just to a detector: the same rows disappear
-    for the whole app population.  system_server, kernel threads and root readers keep the real
-    view, and nothing is unmapped or modified.
+    The mapping itself is legitimate and must stay (it holds compiled code).  Earlier ABK code
+    dropped the complete jit-cache VMA rows for app-uid readers.  Maple 3.9's
+    `ace_map_gap_readability` probe samples addresses in gaps of /proc/self/maps and reads them:
+    dropping a readable 32 MiB jit-cache mapping leaves a readable hole and is reported as
+    "memory mapping visibility mismatch".
+
+    Instead of dropping the rows, keep every VMA row and only replace the displayed file name for
+    app-uid readers with a benign ART code-cache alias:
+
+        /memfd:jit-code-cache (deleted)
+
+    The address range, permissions, pgoff, dev and inode stay exactly as the real VMA.  For the
+    avoiding-detection matching in DuckDetector:
+      * its vmap probe looks for the literal substring "jit-cache"; "jit-code-cache" does not
+        contain it, so multiple executable inodes no longer produce JIT cache drift;
+      * its memory feature accepts "/memfd:jit-code-cache" as a benign ART code cache path.
+    Maple sees a mapped, readable range (no gap).  The real VMA, file and inode are untouched;
+    only the displayed path is normalized.  system_server, kernel threads, root readers and
+    KernelSU-allowlisted apps keep the real view.
 
 Touched file: fs/proc/task_mmu.c.  Re-running is a no-op; missing anchors abort with exit code 2.
 """
@@ -44,15 +58,15 @@ FN_ANCHOR = (
 
 HELPER = (
     "\n"
-    "/* ABK " + MARKER + ": ART creates one executable jit-cache memfd per loaded dex, so an app\n"
-    " * process that also runs an injected dex exposes more than one jit-cache inode and a detector\n"
-    " * reads that as \"JIT cache drift\".  For every ordinary app (uid >= 10000), skip those VMAs\n"
-    " * while listing: the mapping and its code stay untouched, only /proc/<pid>/maps and smaps omit\n"
-    " * the line.  The filter is not detector-specific - it applies to the whole app population -\n"
-    " * while system_server, kernel threads, root readers and KernelSU-allowlisted apps keep the\n"
-    " * real view.\n"
+    "/* ABK " + MARKER + ": ART gives every loaded dex its own jit-cache memfd, so an app process\n"
+    " * that also runs an injected dex exposes more than one jit-cache inode.  Normalize the displayed\n"
+    " * path for ordinary app readers to a benign ART code-cache alias instead of dropping the VMA.\n"
+    " * Dropping the VMA leaves readable holes in /proc/self/maps that Maple's map-gap-readability\n"
+    " * probe reports; keeping the row preserves the address range.  The real VMA/file/inode is not\n"
+    " * modified.  system_server, kernel threads, root readers and KernelSU-allowlisted apps keep\n"
+    " * the real path.\n"
     " */\n"
-    "static inline bool abk_maps_hide_vma(struct vm_area_struct *vma)\n"
+    "static inline bool abk_maps_jit_alias_vma(struct vm_area_struct *vma)\n"
     "{\n"
     "\tconst struct dentry *dentry;\n"
     "\tuid_t uid = current_uid().val;\n"
@@ -73,23 +87,23 @@ HELPER = (
     "\n"
 )
 
-# Anchors use the signature plus the opening brace only: the body layout differs between kernel
-# revisions (Android's pad-vma backport adds get_data_vma()/get_pad_vma(), the plain 6.1 layout
-# passes the vma itself as the void* cursor), and a body anchor already broke one CI run.
-SHOW_MAP_ANCHOR = "static int show_map(struct seq_file *m, void *v)\n{\n"
-SHOW_MAP_ADD_TEMPLATE = (
-    "\n"
-    "\t/* ABK " + MARKER + " */\n"
-    "\tif (abk_maps_hide_vma(@VMA@))\n"
-    "\t\treturn 0;\n"
+PATH_OLD = (
+    "\tif (file) {\n"
+    "\t\tseq_pad(m, ' ');\n"
+    "\t\tseq_file_path(m, file, \"\\n\");\n"
+    "\t\tgoto done;\n"
+    "\t}\n"
 )
 
-SHOW_SMAP_ANCHOR = "static int show_smap(struct seq_file *m, void *v)\n{\n"
-SHOW_SMAP_ADD_TEMPLATE = (
-    "\n"
-    "\t/* ABK " + MARKER + " */\n"
-    "\tif (abk_maps_hide_vma(@VMA@))\n"
-    "\t\treturn 0;\n"
+PATH_NEW = (
+    "\tif (file) {\n"
+    "\t\tseq_pad(m, ' ');\n"
+    "\t\tif (abk_maps_jit_alias_vma(vma))\n"
+    "\t\t\tseq_puts(m, \"/memfd:jit-code-cache (deleted)\");\n"
+    "\t\telse\n"
+    "\t\t\tseq_file_path(m, file, \"\\n\");\n"
+    "\t\tgoto done;\n"
+    "\t}\n"
 )
 
 
@@ -121,37 +135,32 @@ def main():
     for anchor, label in (
         (INCLUDE_ANCHOR, "#include <trace/hooks/mm.h>"),
         (FN_ANCHOR, "show_map_vma definition"),
-        (SHOW_MAP_ANCHOR, "show_map definition"),
-        (SHOW_SMAP_ANCHOR, "show_smap definition"),
+        (PATH_OLD, "show_map_vma file path block"),
     ):
         if text.count(anchor) != 1:
             die("anchor '%s' matched %d times (expected 1) in %s"
                 % (label, text.count(anchor), path))
 
-    # The vma accessor differs between trees: Android's pad-vma backport exposes get_data_vma(),
-    # while the plain 6.1 layout passes the vma itself as the void* iteration cursor.
-    if "get_data_vma(" in text:
-        vma_expr = "get_data_vma(v)"
-    else:
-        vma_expr = "(struct vm_area_struct *)v"
-
-    map_add = SHOW_MAP_ADD_TEMPLATE.replace("@VMA@", vma_expr)
-    smap_add = SHOW_SMAP_ADD_TEMPLATE.replace("@VMA@", vma_expr)
+    if "abk_maps_hide_vma" in text or "abk_maps_jit_alias_vma" in text:
+        die("stale/partial ABK maps filter found in " + path)
 
     text = text.replace(INCLUDE_ANCHOR, INCLUDE_ADD, 1)
     text = text.replace(FN_ANCHOR, HELPER + FN_ANCHOR, 1)
-    text = text.replace(SHOW_MAP_ANCHOR, SHOW_MAP_ANCHOR + map_add, 1)
-    text = text.replace(SHOW_SMAP_ANCHOR, SHOW_SMAP_ANCHOR + smap_add, 1)
+    text = text.replace(PATH_OLD, PATH_NEW, 1)
 
-    if text.count("abk_maps_hide_vma(" + vma_expr + ")") != 2:
-        die("verification failed: expected two call sites")
-    if text.count("static inline bool abk_maps_hide_vma") != 1:
+    if text.count("static inline bool abk_maps_jit_alias_vma") != 1:
         die("verification failed: helper definition missing")
+    if text.count("if (abk_maps_jit_alias_vma(vma))") != 1:
+        die("verification failed: expected exactly one alias call site")
+    if text.count("/memfd:jit-code-cache (deleted)") != 1:
+        die("verification failed: benign jit-code-cache alias missing")
+    if "abk_maps_hide_vma" in text:
+        die("verification failed: old hide helper still present")
 
     with open(path, "w", encoding="utf-8", newline="") as fh:
         fh.write(text)
-    print("[patch] " + REL_SRC + " (app-uid readers no longer see jit-cache VMAs; accessor "
-          + vma_expr + ")")
+    print("[patch] " + REL_SRC + " (app-uid readers see jit-cache ranges under benign "
+          "jit-code-cache alias; rows stay mapped)")
     return 0
 
 
