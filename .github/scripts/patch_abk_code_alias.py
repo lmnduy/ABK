@@ -77,6 +77,7 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-only
 #include <linux/mm_types.h>
 #include <linux/mm_inline.h>
 #include <linux/fs.h>
+#include <linux/file.h>
 #include <linux/mutex.h>
 #include <linux/mmap_lock.h>
 #include <linux/highmem.h>
