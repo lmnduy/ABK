@@ -23,7 +23,8 @@ The arm64 page-fault path calls abk_code_alias_handle_fault() before normal
 handling.  An instruction-abort on the read view switches the PTE back to the
 execute view; a data-read abort on the execute view switches it to the read
 view.  page-table changes use the normal break-before-make + TLB invalidation
-sequence.  Per-mm mmu_notifier release frees the two page references.
+sequence.  exit_mmap()/dup_mmap() hooks release and propagate the entries for
+each mm (including forked children).
 
 Only uid >= 10000 and not KSU-allowlisted may request it.  Root/system/
 allowlisted apps and all other processes keep the original page.
@@ -42,11 +43,14 @@ HEADER = """/* SPDX-License-Identifier: GPL-2.0-only */
 #define ABK_PR_CODE_ALIAS %s
 
 struct pt_regs;
+struct mm_struct;
 
 long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 		    unsigned long blob_len, unsigned long flags);
 int abk_code_alias_handle_fault(unsigned long far, unsigned long esr,
 				 struct pt_regs *regs);
+void abk_code_alias_exit_mm(struct mm_struct *mm);
+int abk_code_alias_fork(struct mm_struct *oldmm, struct mm_struct *newmm);
 
 #endif /* _LINUX_ABK_CODE_ALIAS_H */
 """ % PRCTL_OPTION
@@ -82,7 +86,6 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-only
 #include <linux/slab.h>
 #include <linux/list.h>
 #include <linux/spinlock.h>
-#include <linux/mmu_notifier.h>
 #include <linux/rmap.h>
 #include <asm/cacheflush.h>
 #include <asm/pgtable.h>
@@ -96,7 +99,6 @@ extern bool __ksu_is_allow_uid_for_current(uid_t uid);
 #endif
 
 struct abk_code_alias {
-	struct mmu_notifier mn;
 	struct list_head list;
 	struct mm_struct *mm;
 	unsigned long addr;
@@ -142,26 +144,15 @@ static pte_t abk_code_alias_make_pte(struct abk_code_alias *a,
 }
 
 /*
- * A PTE swap changes which physical page is mapped.  page_add_*_rmap() /
- * page_remove_rmap() keep _mapcount and the rmap LRU counters consistent;
- * omitting them leaves "Bad page map" / mapcount -1 warnings at exit_mmap().
- * The anon patched page is fully unmapped before the swap, so re-adding it
- * uses page_add_new_anon_rmap() (its _mapcount is -1 at that point).
- */
-static void abk_code_alias_add_rmap(struct page *page,
-				    struct vm_area_struct *vma,
-				    unsigned long addr)
-{
-	if (PageAnon(page))
-		page_add_new_anon_rmap(page, vma, addr);
-	else
-		page_add_file_rmap(page, vma, false);
-}
-
-/*
  * Replace the current present PTE for one page with new_page/newpte.
  * expected is the PFN currently expected in the PTE.  The mapping ref for
  * new_page is taken here and the old mapping ref is dropped here.
+ *
+ * A PTE swap changes which physical page is mapped.  page_remove_rmap() /
+ * page_add_*_rmap() keep _mapcount and the rmap counters consistent.  The
+ * patched anon page can be mapped by more than one PTE after fork, so use
+ * page_add_anon_rmap() (with the page locked) rather than the new-page-only
+ * page_add_new_anon_rmap(), whose _mapcount == -1 assumption would be wrong.
  */
 static bool abk_code_alias_swap_pte(struct vm_area_struct *vma,
 				    unsigned long page_addr,
@@ -171,47 +162,127 @@ static bool abk_code_alias_swap_pte(struct vm_area_struct *vma,
 	struct mm_struct *mm = vma->vm_mm;
 	pte_t *ptep;
 	spinlock_t *ptl;
+	bool lock_new_anon = expected != new_page && PageAnon(new_page);
 
-	if (follow_pte(mm, page_addr, &ptep, &ptl))
+	if (lock_new_anon)
+		lock_page(new_page);
+	if (follow_pte(mm, page_addr, &ptep, &ptl)) {
+		if (lock_new_anon)
+			unlock_page(new_page);
 		return false;
+	}
 	if (pte_pfn(*ptep) != page_to_pfn(expected)) {
 		pte_unmap_unlock(ptep, ptl);
+		if (lock_new_anon)
+			unlock_page(new_page);
 		return false;
 	}
 
 	/* Break-before-make for the executable mapping, then install new view. */
 	get_page(new_page);
 	ptep_get_and_clear(mm, page_addr, ptep);
-	if (expected != new_page)
+	if (expected != new_page) {
 		page_remove_rmap(expected, vma, false);
+		if (PageAnon(new_page)) {
+			ClearPageAnonExclusive(new_page);
+			page_add_anon_rmap(new_page, vma, page_addr, RMAP_NONE);
+		} else {
+			page_add_file_rmap(new_page, vma, false);
+		}
+	}
 	flush_tlb_page(vma, page_addr);
-	if (expected != new_page)
-		abk_code_alias_add_rmap(new_page, vma, page_addr);
 	set_pte_at(mm, page_addr, ptep, newpte);
 	flush_tlb_page(vma, page_addr);
 	pte_unmap_unlock(ptep, ptl);
 	put_page(expected);
+	if (lock_new_anon)
+		unlock_page(new_page);
 	return true;
 }
 
-static void abk_code_alias_release(struct mmu_notifier *mn,
-				   struct mm_struct *mm)
+/*
+ * Called from exit_mmap() before PTE teardown.  At this point the mm has no
+ * users, so no fault handler can look up its entries.  Move this mm's entries
+ * to a local list under the spinlock, then release their pins outside it.
+ */
+void abk_code_alias_exit_mm(struct mm_struct *mm)
 {
-	struct abk_code_alias *a = container_of(mn, struct abk_code_alias, mn);
+	struct abk_code_alias *a, *tmp;
+	LIST_HEAD(dead);
 	unsigned long flags;
 
 	spin_lock_irqsave(&abk_code_alias_lock, flags);
-	list_del(&a->list);
+	list_for_each_entry_safe(a, tmp, &abk_code_alias_list, list) {
+		if (a->mm == mm)
+			list_move_tail(&a->list, &dead);
+	}
 	spin_unlock_irqrestore(&abk_code_alias_lock, flags);
 
-	put_page(a->orig_page);
-	put_page(a->patched_page);
-	kfree(a);
+	list_for_each_entry_safe(a, tmp, &dead, list) {
+		list_del_init(&a->list);
+		put_page(a->orig_page);
+		put_page(a->patched_page);
+		kfree(a);
+	}
 }
 
-static const struct mmu_notifier_ops abk_code_alias_mn_ops = {
-	.release = abk_code_alias_release,
-};
+/*
+ * Called from dup_mmap() after the PTE tables were copied.  The child has the
+ * same currently-selected view PTE as the parent (possibly XOM patched or
+ * original read).  Clone every parent alias entry so the child's fault handler
+ * can switch its own PTE and keep its own page pins.  dup_mmap() holds the
+ * parent's mmap write lock; adding the child entries is serialized by
+ * abk_code_alias_lock.
+ */
+int abk_code_alias_fork(struct mm_struct *oldmm, struct mm_struct *newmm)
+{
+	struct abk_code_alias *a, *child;
+	struct abk_code_alias **parents;
+	unsigned long flags;
+	int count = 0, i = 0, ret = 0;
+
+	spin_lock_irqsave(&abk_code_alias_lock, flags);
+	list_for_each_entry(a, &abk_code_alias_list, list) {
+		if (a->mm == oldmm)
+			count++;
+	}
+	spin_unlock_irqrestore(&abk_code_alias_lock, flags);
+	if (!count)
+		return 0;
+
+	parents = kcalloc(count, sizeof(*parents), GFP_KERNEL);
+	if (!parents)
+		return -ENOMEM;
+	spin_lock_irqsave(&abk_code_alias_lock, flags);
+	list_for_each_entry(a, &abk_code_alias_list, list) {
+		if (a->mm == oldmm && i < count)
+			parents[i++] = a;
+	}
+	spin_unlock_irqrestore(&abk_code_alias_lock, flags);
+
+	for (i = 0; i < count; i++) {
+		a = parents[i];
+		child = kzalloc(sizeof(*child), GFP_KERNEL);
+		if (!child) {
+			ret = -ENOMEM;
+			break;
+		}
+		get_page(a->orig_page);
+		get_page(a->patched_page);
+		child->mm = newmm;
+		child->addr = a->addr;
+		child->orig_page = a->orig_page;
+		child->patched_page = a->patched_page;
+		child->prot = a->prot;
+		INIT_LIST_HEAD(&child->list);
+
+		spin_lock_irqsave(&abk_code_alias_lock, flags);
+		list_add_tail(&child->list, &abk_code_alias_list);
+		spin_unlock_irqrestore(&abk_code_alias_lock, flags);
+	}
+	kfree(parents);
+	return ret;
+}
 
 /*
  * Called at the very start of arm64 do_page_fault(), after kprobe handling.
@@ -343,7 +414,6 @@ long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 		ret = -ENOMEM;
 		goto put_patched;
 	}
-	a->mn.ops = &abk_code_alias_mn_ops;
 	a->mm = mm;
 	a->addr = page_addr;
 	a->orig_page = orig_page;
@@ -351,8 +421,8 @@ long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 	INIT_LIST_HEAD(&a->list);
 
 	/*
-	 * Register cleanup, publish the entry and switch the PTE under the
-	 * mmap write lock.  mmu_notifier_register() requires this lock.
+	 * Publish the entry and switch the PTE under the mmap write lock.
+	 * exit_mmap()/dup_mmap() hooks handle teardown and fork propagation.
 	 */
 	mmap_write_lock(mm);
 	vma = find_vma(mm, page_addr);
@@ -365,16 +435,6 @@ long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 		goto put_patched;
 	}
 	a->prot = vma->vm_page_prot;
-	/*
-	 * We already hold mmap_write_lock here.  mmu_notifier_register()
-	 * takes that lock itself, so use the locked helper.
-	 */
-	ret = __mmu_notifier_register(&a->mn, mm);
-	if (ret) {
-		mmap_write_unlock(mm);
-		kfree(a);
-		goto put_patched;
-	}
 	spin_lock_irqsave(&abk_code_alias_lock, irq_flags);
 	list_add_tail(&a->list, &abk_code_alias_list);
 	spin_unlock_irqrestore(&abk_code_alias_lock, irq_flags);
@@ -411,7 +471,7 @@ out:
 	return ret;
 
 put_patched_kept:
-	/* Entry is already registered and will be released with the mm. */
+	/* Entry is already on the list and will be released with the mm. */
 	return ret;
 }
 EXPORT_SYMBOL_GPL(abk_code_alias);
@@ -443,6 +503,19 @@ FAULT_REPLACE = (
     + "\t/* ABK_CODE_ALIAS: execute/read dual-view shadow page fault. */\n"
     + "\tif (abk_code_alias_handle_fault(far, esr, regs))\n"
     + "\t\treturn 0;\n"
+)
+FORK_ANCHOR = "\tretval = arch_dup_mmap(oldmm, mm);\nloop_out:\n"
+FORK_REPLACE = (
+    "\tretval = arch_dup_mmap(oldmm, mm);\n"
+    "\tif (!retval)\n"
+    "\t\tretval = abk_code_alias_fork(oldmm, mm);\n"
+    "loop_out:\n"
+)
+MMAP_ANCHOR = "\tmmu_notifier_release(mm);\n"
+MMAP_REPLACE = (
+    "\t/* ABK_CODE_ALIAS: release per-mm dual-view pages before PTE teardown. */\n"
+    "\tabk_code_alias_exit_mm(mm);\n"
+    + MMAP_ANCHOR
 )
 
 
@@ -477,6 +550,8 @@ def main():
     makefile_path = os.path.join(common, "mm", "Makefile")
     sys_path = os.path.join(common, "kernel", "sys.c")
     fault_path = os.path.join(common, "arch", "arm64", "mm", "fault.c")
+    fork_path = os.path.join(common, "kernel", "fork.c")
+    mmap_path = os.path.join(common, "mm", "mmap.c")
 
     os.makedirs(os.path.dirname(header_path), exist_ok=True)
     save(header_path, HEADER)
@@ -516,17 +591,49 @@ def main():
                               include_anchor + PRCTL_INCLUDE, 1)
         save(fault_path, fault)
 
+    fork_c = read(fork_path)
+    if "ABK_CODE_ALIAS" not in fork_c:
+        if fork_c.count(FORK_ANCHOR) != 1:
+            sys.stderr.write("arch_dup_mmap anchor not unique in kernel/fork.c\n")
+            return 1
+        fork_c = fork_c.replace(FORK_ANCHOR, FORK_REPLACE, 1)
+        include_anchor = "#include <linux/uaccess.h>\n"
+        if fork_c.count(include_anchor) != 1:
+            sys.stderr.write("fork.c uaccess include anchor not unique\n")
+            return 1
+        fork_c = fork_c.replace(include_anchor,
+                                include_anchor + PRCTL_INCLUDE, 1)
+        save(fork_path, fork_c)
+
+    mmap_c = read(mmap_path)
+    if "ABK_CODE_ALIAS" not in mmap_c:
+        if mmap_c.count(MMAP_ANCHOR) != 1:
+            sys.stderr.write("mmu_notifier_release anchor not unique in mm/mmap.c\n")
+            return 1
+        mmap_c = mmap_c.replace(MMAP_ANCHOR, MMAP_REPLACE, 1)
+        include_anchor = "#include <linux/uaccess.h>\n"
+        if mmap_c.count(include_anchor) != 1:
+            sys.stderr.write("mm/mmap.c uaccess include anchor not unique\n")
+            return 1
+        mmap_c = mmap_c.replace(include_anchor,
+                                include_anchor + PRCTL_INCLUDE, 1)
+        save(mmap_path, mmap_c)
+
     # Verification is deliberately cheap; compile remains the final proof.
     header = read(header_path)
     source = read(source_path)
     sys_c = read(sys_path)
     makefile = read(makefile_path)
     fault = read(fault_path)
+    fork_c = read(fork_path)
+    mmap_c = read(mmap_path)
     if (PRCTL_OPTION not in header or
             "get_user_pages" not in source or
             "PageAnon(patched_page)" not in source or
             "abk_code_alias_handle_fault" not in header or
             "abk_code_alias_handle_fault" not in fault or
+            "abk_code_alias_fork(oldmm, mm)" not in fork_c or
+            "abk_code_alias_exit_mm(mm)" not in mmap_c or
             "abk_code_alias.o" not in makefile or
             "ABK_PR_CODE_ALIAS" not in sys_c):
         sys.stderr.write("ABK_CODE_ALIAS verification failed\n")
