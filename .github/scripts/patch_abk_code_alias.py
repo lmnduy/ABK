@@ -343,7 +343,11 @@ long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 		goto put_patched;
 	}
 	a->prot = vma->vm_page_prot;
-	ret = mmu_notifier_register(&a->mn, mm);
+	/*
+	 * We already hold mmap_write_lock here.  mmu_notifier_register()
+	 * takes that lock itself, so use the locked helper.
+	 */
+	ret = __mmu_notifier_register(&a->mn, mm);
 	if (ret) {
 		mmap_write_unlock(mm);
 		kfree(a);
