@@ -83,6 +83,7 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-only
 #include <linux/list.h>
 #include <linux/spinlock.h>
 #include <linux/mmu_notifier.h>
+#include <linux/rmap.h>
 #include <asm/cacheflush.h>
 #include <asm/pgtable.h>
 #include <asm/tlbflush.h>
@@ -141,6 +142,23 @@ static pte_t abk_code_alias_make_pte(struct abk_code_alias *a,
 }
 
 /*
+ * A PTE swap changes which physical page is mapped.  page_add_*_rmap() /
+ * page_remove_rmap() keep _mapcount and the rmap LRU counters consistent;
+ * omitting them leaves "Bad page map" / mapcount -1 warnings at exit_mmap().
+ * The anon patched page is fully unmapped before the swap, so re-adding it
+ * uses page_add_new_anon_rmap() (its _mapcount is -1 at that point).
+ */
+static void abk_code_alias_add_rmap(struct page *page,
+				    struct vm_area_struct *vma,
+				    unsigned long addr)
+{
+	if (PageAnon(page))
+		page_add_new_anon_rmap(page, vma, addr);
+	else
+		page_add_file_rmap(page, vma, false);
+}
+
+/*
  * Replace the current present PTE for one page with new_page/newpte.
  * expected is the PFN currently expected in the PTE.  The mapping ref for
  * new_page is taken here and the old mapping ref is dropped here.
@@ -164,7 +182,11 @@ static bool abk_code_alias_swap_pte(struct vm_area_struct *vma,
 	/* Break-before-make for the executable mapping, then install new view. */
 	get_page(new_page);
 	ptep_get_and_clear(mm, page_addr, ptep);
+	if (expected != new_page)
+		page_remove_rmap(expected, vma, false);
 	flush_tlb_page(vma, page_addr);
+	if (expected != new_page)
+		abk_code_alias_add_rmap(new_page, vma, page_addr);
 	set_pte_at(mm, page_addr, ptep, newpte);
 	flush_tlb_page(vma, page_addr);
 	pte_unmap_unlock(ptep, ptl);
