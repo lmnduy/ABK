@@ -45,7 +45,7 @@ struct pt_regs;
 
 long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 		    unsigned long blob_len, unsigned long flags);
-bool abk_code_alias_handle_fault(unsigned long far, unsigned long esr,
+int abk_code_alias_handle_fault(unsigned long far, unsigned long esr,
 				 struct pt_regs *regs);
 
 #endif /* _LINUX_ABK_CODE_ALIAS_H */
@@ -65,6 +65,8 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-only
  * Only a normal, non-allowlisted app uid may install the alias.  The first
  * page of each alias is per-mm; no physical page is shared between processes.
  */
+/* qcom/Android 6.1 clang17 otherwise warns on dead _NSIG_WORDS arms. */
+#pragma GCC diagnostic ignored "-Warray-bounds"
 #include <linux/abk_code_alias.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
@@ -194,8 +196,8 @@ static const struct mmu_notifier_ops abk_code_alias_mn_ops = {
  * Return true when this fault was a dual-view permission fault and the PTE
  * has been switched for the instruction to retry.
  */
-bool abk_code_alias_handle_fault(unsigned long far, unsigned long esr,
-				 struct pt_regs *regs)
+int abk_code_alias_handle_fault(unsigned long far, unsigned long esr,
+				struct pt_regs *regs)
 {
 	struct mm_struct *mm = current->mm;
 	struct abk_code_alias *a;
@@ -206,17 +208,17 @@ bool abk_code_alias_handle_fault(unsigned long far, unsigned long esr,
 	bool switched = false;
 
 	if (!mm || !user_mode(regs))
-		return false;
+		return 0;
 
 	instruction = (ESR_ELx_EC(esr) == ESR_ELx_EC_IABT_LOW);
 	data_read = (ESR_ELx_EC(esr) == ESR_ELx_EC_DABT_LOW) &&
 		    !(esr & ESR_ELx_WNR);
 	if (!instruction && !data_read)
-		return false;
+		return 0;
 
 	a = abk_code_alias_lookup(mm, page_addr);
 	if (!a)
-		return false;
+		return 0;
 
 	mmap_read_lock(mm);
 	vma = find_vma(mm, page_addr);
@@ -240,7 +242,7 @@ bool abk_code_alias_handle_fault(unsigned long far, unsigned long esr,
 		}
 	}
 	mmap_read_unlock(mm);
-	return switched;
+	return switched ? 1 : 0;
 }
 
 long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
