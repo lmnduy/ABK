@@ -76,6 +76,8 @@ SOURCE = r"""// SPDX-License-Identifier: GPL-2.0-only
 #include <linux/mm.h>
 #include <linux/mm_types.h>
 #include <linux/mm_inline.h>
+#include <linux/fs.h>
+#include <linux/mutex.h>
 #include <linux/mmap_lock.h>
 #include <linux/highmem.h>
 #include <linux/page-flags.h>
@@ -105,10 +107,15 @@ struct abk_code_alias {
 	struct page *orig_page;
 	struct page *patched_page;
 	pgprot_t prot;
+	/* Identity of the original VMA this alias was installed for. */
+	struct file *file;
+	pgoff_t pgoff;
 };
 
 static LIST_HEAD(abk_code_alias_list);
 static DEFINE_SPINLOCK(abk_code_alias_lock);
+/* Serialize prctl installs/updates so two threads cannot add the same page twice. */
+static DEFINE_MUTEX(abk_code_alias_install_lock);
 
 static struct abk_code_alias *
 abk_code_alias_lookup(struct mm_struct *mm, unsigned long addr)
@@ -144,6 +151,29 @@ static pte_t abk_code_alias_make_pte(struct abk_code_alias *a,
 }
 
 /*
+ * A VMA can be split, mprotected, munmapped and replaced while the alias
+ * entry is alive.  Never switch a PTE unless the faulting VMA still maps the
+ * same file at the same page offset and still has the executable, private
+ * shape the alias was installed for.
+ */
+static bool abk_code_alias_vma_matches(struct abk_code_alias *a,
+				       struct vm_area_struct *vma,
+				       unsigned long page_addr)
+{
+	unsigned long pgoff;
+
+	if (!vma || page_addr < vma->vm_start || page_addr >= vma->vm_end)
+		return false;
+	if (!(vma->vm_flags & VM_EXEC) ||
+	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)))
+		return false;
+	if (!a->file || vma->vm_file != a->file)
+		return false;
+	pgoff = vma->vm_pgoff + ((page_addr - vma->vm_start) >> PAGE_SHIFT);
+	return pgoff == a->pgoff;
+}
+
+/*
  * Replace the current present PTE for one page with new_page/newpte.
  * expected is the PFN currently expected in the PTE.  The mapping ref for
  * new_page is taken here and the old mapping ref is dropped here.
@@ -171,7 +201,7 @@ static bool abk_code_alias_swap_pte(struct vm_area_struct *vma,
 			unlock_page(new_page);
 		return false;
 	}
-	if (pte_pfn(*ptep) != page_to_pfn(expected)) {
+	if (!pte_present(*ptep) || pte_pfn(*ptep) != page_to_pfn(expected)) {
 		pte_unmap_unlock(ptep, ptl);
 		if (lock_new_anon)
 			unlock_page(new_page);
@@ -225,6 +255,8 @@ void abk_code_alias_exit_mm(struct mm_struct *mm)
 		list_del_init(&a->list);
 		put_page(a->orig_page);
 		put_page(a->patched_page);
+		if (a->file)
+			fput(a->file);
 		kfree(a);
 	}
 }
@@ -277,6 +309,10 @@ int abk_code_alias_fork(struct mm_struct *oldmm, struct mm_struct *newmm)
 		child->orig_page = a->orig_page;
 		child->patched_page = a->patched_page;
 		child->prot = a->prot;
+		child->file = a->file;
+		if (child->file)
+			get_file(child->file);
+		child->pgoff = a->pgoff;
 		INIT_LIST_HEAD(&child->list);
 
 		spin_lock_irqsave(&abk_code_alias_lock, flags);
@@ -318,9 +354,7 @@ int abk_code_alias_handle_fault(unsigned long far, unsigned long esr,
 
 	mmap_read_lock(mm);
 	vma = find_vma(mm, page_addr);
-	if (vma && page_addr >= vma->vm_start && page_addr < vma->vm_end &&
-	    (vma->vm_flags & VM_EXEC) &&
-	    !(vma->vm_flags & (VM_SHARED | VM_MAYSHARE))) {
+	if (abk_code_alias_vma_matches(a, vma, page_addr)) {
 		if (instruction) {
 			pte_t pte = abk_code_alias_make_pte(a, a->patched_page,
 							    true);
@@ -354,6 +388,7 @@ long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 	unsigned long page_addr = entry_va & PAGE_MASK;
 	unsigned long offset = entry_va & ~PAGE_MASK;
 	unsigned long irq_flags;
+	bool listed = false;
 
 	if (flags != 0 || !blob_len || blob_len > PAGE_SIZE ||
 	    offset + blob_len > PAGE_SIZE || !mm)
@@ -371,6 +406,9 @@ long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 	if (IS_ERR(patch))
 		return PTR_ERR(patch);
 
+	/* Serialize installs so two threads cannot register the same page twice. */
+	mutex_lock(&abk_code_alias_install_lock);
+
 	/* Further hooks in the same page just add bytes to the patched page. */
 	a = abk_code_alias_lookup(mm, page_addr);
 	if (a) {
@@ -381,66 +419,73 @@ long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 		kunmap_local(kaddr);
 		set_page_dirty_lock(a->patched_page);
 		kfree(patch);
+		mutex_unlock(&abk_code_alias_install_lock);
 		return 0;
 	}
-
-	/*
-	 * Keep the original file/COW page as the read view, and let the normal
-	 * private COW path create the per-process patched page.
-	 */
-	got = get_user_pages(page_addr, 1, 0, &orig_page, &vma);
-	if (got != 1) {
-		ret = got < 0 ? got : -EFAULT;
-		goto out;
-	}
-	got = get_user_pages(page_addr, 1, FOLL_WRITE | FOLL_FORCE,
-			     &patched_page, NULL);
-	if (got != 1) {
-		ret = got < 0 ? got : -EFAULT;
-		goto put_orig;
-	}
-	if (!PageAnon(patched_page) || patched_page == orig_page) {
-		/* Cannot provide an original read view for this mapping. */
-		ret = -EOPNOTSUPP;
-		goto put_patched;
-	}
-
-	kaddr = kmap_local_page(patched_page);
-	memcpy((char *)kaddr + offset, patch, blob_len);
-	flush_icache_range((unsigned long)kaddr,
-			   (unsigned long)kaddr + PAGE_SIZE);
-	kunmap_local(kaddr);
-	set_page_dirty_lock(patched_page);
 
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a) {
 		ret = -ENOMEM;
-		goto put_patched;
+		goto out;
 	}
-	a->mm = mm;
-	a->addr = page_addr;
-	a->orig_page = orig_page;
-	a->patched_page = patched_page;
-	INIT_LIST_HEAD(&a->list);
 
 	/*
-	 * Publish the entry and switch the PTE under the mmap write lock.
-	 * exit_mmap()/dup_mmap() hooks handle teardown and fork propagation.
+	 * Validate and mutate the VMA under its write lock.  An mmap/munmap or
+	 * replacement between the GUP COW and the PTE publish used to leave an
+	 * untracked COW page behind; holding the lock across the COW, validation,
+	 * list publication and PTE install makes the operation atomic per mm.
 	 */
 	mmap_write_lock(mm);
 	vma = find_vma(mm, page_addr);
 	if (!vma || page_addr < vma->vm_start || page_addr >= vma->vm_end ||
 	    !(vma->vm_flags & VM_EXEC) ||
-	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE))) {
+	    (vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) || !vma->vm_file) {
 		ret = -EACCES;
 		mmap_write_unlock(mm);
-		kfree(a);
-		goto put_patched;
+		goto out_free_a;
 	}
+	a->mm = mm;
+	a->addr = page_addr;
 	a->prot = vma->vm_page_prot;
+	a->file = get_file(vma->vm_file);
+	a->pgoff = vma->vm_pgoff + ((page_addr - vma->vm_start) >> PAGE_SHIFT);
+	INIT_LIST_HEAD(&a->list);
+
+	got = get_user_pages(page_addr, 1, 0, &orig_page, NULL);
+	if (got != 1) {
+		ret = got < 0 ? got : -EFAULT;
+		mmap_write_unlock(mm);
+		fput(a->file);
+		a->file = NULL;
+		goto out_free_a;
+	}
+	got = get_user_pages(page_addr, 1, FOLL_WRITE | FOLL_FORCE,
+			     &patched_page, NULL);
+	if (got != 1) {
+		ret = got < 0 ? got : -EFAULT;
+		mmap_write_unlock(mm);
+		fput(a->file);
+		a->file = NULL;
+		goto put_orig_unlock;
+	}
+	/*
+	 * Keep the original file page as the read view and the normal private
+	 * COW page as the executable patched view.
+	 */
+	if (!PageAnon(patched_page) || patched_page == orig_page) {
+		ret = -EOPNOTSUPP;
+		mmap_write_unlock(mm);
+		fput(a->file);
+		a->file = NULL;
+		goto put_patched_unlock;
+	}
+	a->orig_page = orig_page;
+	a->patched_page = patched_page;
+
 	spin_lock_irqsave(&abk_code_alias_lock, irq_flags);
 	list_add_tail(&a->list, &abk_code_alias_list);
 	spin_unlock_irqrestore(&abk_code_alias_lock, irq_flags);
+	listed = true;
 
 	{
 		pte_t pte = abk_code_alias_make_pte(a, patched_page, true);
@@ -448,9 +493,29 @@ long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 						  patched_page, patched_page,
 						  pte);
 		if (!ok) {
-			/* Leave the entry for mm release; do not claim success. */
+			/*
+			 * The PTE was not the expected COW page (another fault or
+			 * remap won).  Do not publish a dangling alias; drop the
+			 * entry and its pins.  The COW page itself stays mapped
+			 * with its original bytes, never the hook blob.
+			 */
+			spin_lock_irqsave(&abk_code_alias_lock, irq_flags);
+			list_del_init(&a->list);
+			spin_unlock_irqrestore(&abk_code_alias_lock, irq_flags);
+			listed = false;
 			ret = -EFAULT;
 		} else {
+			/*
+			 * Copy the hook bytes only after the PTE is installed.  If
+			 * the swap fails, the COW page still contains the original
+			 * code with no untracked hook bytes left behind.
+			 */
+			kaddr = kmap_local_page(patched_page);
+			memcpy((char *)kaddr + offset, patch, blob_len);
+			flush_icache_range((unsigned long)kaddr,
+					   (unsigned long)kaddr + PAGE_SIZE);
+			kunmap_local(kaddr);
+			set_page_dirty_lock(patched_page);
 			ret = 0;
 		}
 	}
@@ -458,24 +523,36 @@ long abk_code_alias(unsigned long entry_va, unsigned long blob_va,
 	if (!ret) {
 		pr_info_ratelimited("ABK_CODE_ALIAS: uid=%u page=%lx entry=%lx len=%lu\\n",
 				    uid, page_addr, entry_va, blob_len);
+		kfree(patch);
+		mutex_unlock(&abk_code_alias_install_lock);
+		return 0;
 	}
-	kfree(patch);
-	if (ret)
-		goto put_patched_kept;
 
-	return ret;
-
-put_patched:
+	if (listed) {
+		spin_lock_irqsave(&abk_code_alias_lock, irq_flags);
+		list_del_init(&a->list);
+		spin_unlock_irqrestore(&abk_code_alias_lock, irq_flags);
+	}
+	/* Failed after both pages were pinned: release the alias and its pins. */
 	put_page(patched_page);
-put_orig:
 	put_page(orig_page);
+	fput(a->file);
+	kfree(a);
 out:
 	kfree(patch);
+	mutex_unlock(&abk_code_alias_install_lock);
 	return ret;
 
-put_patched_kept:
-	/* Entry is already on the list and will be released with the mm. */
-	return ret;
+out_free_a:
+	kfree(a);
+	goto out;
+
+put_patched_unlock:
+	put_page(patched_page);
+put_orig_unlock:
+	put_page(orig_page);
+	kfree(a);
+	goto out;
 }
 EXPORT_SYMBOL_GPL(abk_code_alias);
 """
