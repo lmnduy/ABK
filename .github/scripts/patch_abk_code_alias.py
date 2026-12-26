@@ -182,6 +182,9 @@ static bool abk_code_alias_swap_pte(struct vm_area_struct *vma,
 	get_page(new_page);
 	ptep_get_and_clear(mm, page_addr, ptep);
 	if (expected != new_page) {
+		/* Moving the PTE between anon and shmem changes the mm RSS class. */
+		dec_mm_counter(mm, mm_counter(expected));
+		inc_mm_counter(mm, mm_counter(new_page));
 		page_remove_rmap(expected, vma, false);
 		if (PageAnon(new_page)) {
 			ClearPageAnonExclusive(new_page);
