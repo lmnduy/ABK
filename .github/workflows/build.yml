@@ -7385,7 +7385,11 @@ jobs:
               if [ -s "$FRAG" ]; then
                 FRAG_FLAG="--defconfig_fragment=//common:arch/arm64/configs/ksu.fragment"
               fi
-              LTO_FLAG="--lto=thin"
+              # Private build runner: cold thin-LTO takes longer than the
+              # hosted runner survives (it was preempted at ~41 min).  Use
+              # no-LTO for the private validation kernel so the hardening can
+              # be flashed and tested; the public dev build is unchanged.
+              LTO_FLAG="--lto=none"
               if [ "${{ inputs.kernel_version }}" = "6.12" ]; then
                 LTO_FLAG="--lto=none"
               fi
