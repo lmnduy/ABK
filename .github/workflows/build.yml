@@ -7078,26 +7078,6 @@ jobs:
           python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::maps jit filter patcher FAILED"; exit 1; }
           echo "[ABK] app-uid readers no longer see jit-cache VMAs"
 
-      - name: 进程私有代码页别名 (ABK)
-        if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
-        working-directory: ${{ env.KERNEL_ROOT }}
-        run: |
-          set -uo pipefail
-          PATCHER="$GITHUB_WORKSPACE/.github/scripts/patch_abk_code_alias.py"
-          [ -f "$PATCHER" ] || { echo "::error::code alias patcher missing"; exit 1; }
-          python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::code alias patcher FAILED"; exit 1; }
-          COMMON="$KERNEL_ROOT"
-          [ -f "$COMMON/kernel/sys.c" ] || COMMON="$KERNEL_ROOT/common"
-          for SRC in "$COMMON/mm/abk_code_alias.c" "$COMMON/kernel/sys.c" "$COMMON/mm/Makefile" "$COMMON/arch/arm64/mm/fault.c" "$COMMON/kernel/fork.c" "$COMMON/mm/mmap.c"; do
-            [ -f "$SRC" ] || { echo "::error::missing code alias source $SRC"; exit 1; }
-          done
-          grep -q 'ABK_CODE_ALIAS' "$COMMON/mm/abk_code_alias.c" || { echo "::error::code alias implementation missing"; exit 1; }
-          grep -q 'ABK_PR_CODE_ALIAS' "$COMMON/kernel/sys.c" || { echo "::error::prctl dispatch missing"; exit 1; }
-          grep -q 'abk_code_alias_handle_fault' "$COMMON/arch/arm64/mm/fault.c" || { echo "::error::arm64 dual-view fault hook missing"; exit 1; }
-          grep -q 'abk_code_alias_fork(oldmm, mm)' "$COMMON/kernel/fork.c" || { echo "::error::dual-view fork hook missing"; exit 1; }
-          grep -q 'abk_code_alias_exit_mm(mm)' "$COMMON/mm/mmap.c" || { echo "::error::dual-view exit_mmap hook missing"; exit 1; }
-          echo "[ABK] ABK_CODE_ALIAS installed: execute-only patched view + original read view, ordinary app uids only"
-
       - name: 隐藏 ART 内存关键字 (ABK)
         if: inputs.enable_susfs && (inputs.ksu_variant == 'BakaSU' || inputs.ksu_variant == 'SukiSU') && inputs.android_version == 'android14' && inputs.kernel_version == '6.1'
         working-directory: ${{ env.KERNEL_ROOT }}
