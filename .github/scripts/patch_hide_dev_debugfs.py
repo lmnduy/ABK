@@ -30,7 +30,7 @@ INCLUDE_ADD = (
 )
 FWD_DECL = (
     "/* ABK " + MARKER + " */\n"
-    "static bool abk_should_hide_dev_debugfs(struct vfsmount *mnt);\n"
+    "static bool __maybe_unused abk_should_hide_dev_debugfs(struct vfsmount *mnt);\n"
 )
 
 HELPER = (
@@ -42,7 +42,7 @@ HELPER = (
     " */\n"
     "extern bool susfs_is_current_app_uid(void);\n"
     "extern bool susfs_is_current_ksu_domain(void);\n"
-    "static bool abk_should_hide_dev_debugfs(struct vfsmount *mnt)\n"
+    "static bool __maybe_unused abk_should_hide_dev_debugfs(struct vfsmount *mnt)\n"
     "{\n"
     "\tstruct super_block *sb = mnt->mnt_sb;\n"
     "\tstruct path p = { .dentry = mnt->mnt_root, .mnt = mnt };\n"
@@ -130,7 +130,7 @@ def main():
         fh.write(text)
 
     call_sites = text.count("if (abk_should_hide_dev_debugfs(mnt))")
-    defn = text.find("static bool abk_should_hide_dev_debugfs(struct vfsmount *mnt)\n{")
+    defn = text.find("static bool __maybe_unused abk_should_hide_dev_debugfs(struct vfsmount *mnt)\n{")
     first_call = text.find("if (abk_should_hide_dev_debugfs(mnt))")
     checks = [
         (MARKER in text, "marker"),
