@@ -205,14 +205,15 @@ GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 OFFICIAL_STABLE_REF="08a3b087e49227c8a6731c5f1114998b5e25255b"  # tiann/KernelSU main HEAD (2026-09-30)
 SUKISU_STABLE_REF="cf87e3f4ddd3f6e5464d85acf56aaa6950e70841"    # SukiSU-Ultra main HEAD (2026-09-30)
 # 2026-12-15: 使用 Baka-SU/BakaSU 官方来源与官方签名管理器，固定到 upstream main commit 963810b。
-BAKASU_STABLE_REF="963810b7a14406599ced98b8d64107921b01a951"  # Baka-SU/BakaSU main HEAD (2026-12-15)
+# 2026-12-29: 同步 upstream main commit 745447ad（SELinux hook rollback 保留原始回调），旧 963810b 保留作回退。
+BAKASU_STABLE_REF="745447ad6bb3feb17175677231374aa186110ea1"  # Baka-SU/BakaSU main HEAD (2026-12-29)
 
 # Dev = 开发层，同为静态钉版；当前与 Stable 同步钉到最新 commit（"都最新"）。
 # Baka-SU/BakaSU 没有 dev 分支（只有 main 与若干 feature 分支），故 BAKASU_DEV_REF 与
 # BAKASU_STABLE_REF 指向同一个 main HEAD；其他变体若有 dev 分支仍可各自独立钉版。
 OFFICIAL_DEV_REF="08a3b087e49227c8a6731c5f1114998b5e25255b"
 SUKISU_DEV_REF="cf87e3f4ddd3f6e5464d85acf56aaa6950e70841"
-BAKASU_DEV_REF="963810b7a14406599ced98b8d64107921b01a951"
+BAKASU_DEV_REF="745447ad6bb3feb17175677231374aa186110ea1"
 
 # Latest = 最新层，动态追踪各上游 main 的最新（有成功 build-manager/Release run 的）commit。
 # 解析逻辑见 resolve_tracking / ksu_resolve_branch_sha。
