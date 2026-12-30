@@ -24,6 +24,7 @@ import os
 import sys
 
 MARKER = "ABK_DRV_ALLOWLIST"
+OWNER_MARKER = "ABK_DRV_OWNER_HOOK"
 REL_SUSFS = os.path.join("fs", "susfs.c")
 
 INCLUDES = (
@@ -274,6 +275,13 @@ static struct abk_drv_owner_name abk_drv_owner_modules[ABK_DRV_OWNER_MODULE_MAX]
 static u32 abk_drv_owner_module_nr;
 static DEFINE_SPINLOCK(abk_drv_owner_lock);
 
+/* Use the same effective caller identity for recording and for filtering, so
+ * isolated workers and their host app are treated as the same owner. */
+static uid_t abk_drv_effective_caller_uid(void)
+{
+	return susfs_abk_effective_caller_uid(current_uid().val);
+}
+
 static void abk_drv_owner_char_drop_overlap(u32 major, u32 minor, u32 count)
 {
 	u32 i = 0;
@@ -303,7 +311,7 @@ void susfs_abk_note_char_owner(dev_t dev, unsigned int count)
 {
 	u32 major = (u32)(dev >> 20);
 	u32 minor = (u32)(dev & 0xfffffU);
-	uid_t uid = current_uid().val;
+	uid_t uid = abk_drv_effective_caller_uid();
 	unsigned long flags;
 	struct abk_drv_owner_char *e;
 
@@ -384,7 +392,7 @@ void susfs_abk_note_input_owner(const char *name)
 	abk_drv_owner_name_upsert(abk_drv_owner_inputs,
 				  &abk_drv_owner_input_nr,
 				  ABK_DRV_OWNER_INPUT_MAX, name,
-				  current_uid().val);
+				  abk_drv_effective_caller_uid());
 }
 
 void susfs_abk_note_module_owner(const char *name)
@@ -392,7 +400,7 @@ void susfs_abk_note_module_owner(const char *name)
 	abk_drv_owner_name_upsert(abk_drv_owner_modules,
 				  &abk_drv_owner_module_nr,
 				  ABK_DRV_OWNER_MODULE_MAX, name,
-				  current_uid().val);
+				  abk_drv_effective_caller_uid());
 }
 
 static bool abk_drv_owner_char_matches(u32 packed, uid_t caller)
@@ -454,7 +462,7 @@ static bool abk_drv_sysfs_is_hidden(struct inode *inode)
 		return false;
 	if (!abk_drv_current_is_filtered())
 		return false;
-	owner_uid = susfs_abk_effective_caller_uid(current_uid().val);
+	owner_uid = abk_drv_effective_caller_uid();
 	kn = inode->i_private;
 	if (!kn)
 		return false;
@@ -678,12 +686,65 @@ def patch_owner_tracking(root):
     """Record the creating process UID for sysfs driver entries it creates.
 
     The sysfs filter in susfs.c then exempts the creator from seeing its own
-    entries as hidden.  Hooks only call into susfs.c, so no extra headers or
-    exports are required in the core kernel files.
+    entries as hidden.  The hook prototypes are declared in <linux/susfs.h>,
+    which is verified before any hook is installed.
     """
     base = os.path.join(root, "common")
     if not os.path.isdir(os.path.join(base, "fs")):
         base = root
+
+    header_path = os.path.join(base, "include", "linux", "susfs.h")
+    if not os.path.isfile(header_path):
+        die("include/linux/susfs.h not found under " + root)
+    owner_checks = (
+        (header_path, (
+            "void susfs_abk_note_char_owner(dev_t dev, unsigned int count);",
+            "void susfs_abk_forget_char_owner(dev_t dev, unsigned int count);",
+            "void susfs_abk_note_input_owner(const char *name);",
+            "void susfs_abk_note_module_owner(const char *name);",
+        )),
+        (os.path.join(base, "fs", "char_dev.c"), (
+            "susfs_abk_note_char_owner(dev, count);",
+            "susfs_abk_forget_char_owner(p->dev, p->count);",
+        )),
+        (os.path.join(base, "drivers", "input", "input.c"), (
+            "susfs_abk_note_input_owner(dev_name(&dev->dev));",
+        )),
+        (os.path.join(base, "drivers", "input", "evdev.c"), (
+            "susfs_abk_note_input_owner(dev_name(&evdev->dev));",
+        )),
+        (os.path.join(base, "kernel", "module", "main.c"), (
+            "susfs_abk_note_module_owner(mod->name);",
+        )),
+    )
+    if all(OWNER_MARKER in load(path) for path, _ in owner_checks):
+        for path, tokens in owner_checks:
+            text = load(path)
+            for token in tokens:
+                if token not in text:
+                    die("verification failed: %s missing in %s" % (token, path))
+        print("[patch] owner tracking hooks already installed in susfs.h/char_dev/input/evdev/module")
+        return
+
+    text = load(header_path)
+    text = replace_once(
+        text,
+        "/* susfs_init */\nvoid susfs_init(void);\n\n#endif\n",
+        "/* susfs_init */\nvoid susfs_init(void);\n\n"
+        "/* ABK_DRV_OWNER_HOOK: sysfs driver entry ownership tracking (modes 7/8/9). */\n"
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "void susfs_abk_note_char_owner(dev_t dev, unsigned int count);\n"
+        "void susfs_abk_forget_char_owner(dev_t dev, unsigned int count);\n"
+        "void susfs_abk_note_input_owner(const char *name);\n"
+        "void susfs_abk_note_module_owner(const char *name);\n"
+        "#endif\n\n"
+        "#endif\n",
+        "include/linux/susfs.h ABK driver owner prototypes",
+    )
+    for token in owner_checks[0][1]:
+        if token not in text:
+            die("verification failed: %s missing in %s" % (token, header_path))
+    save(header_path, text)
 
     char_path = os.path.join(base, "fs", "char_dev.c")
     text = load(char_path)
@@ -691,11 +752,10 @@ def patch_owner_tracking(root):
         text,
         "int cdev_add(struct cdev *p, dev_t dev, unsigned count)\n{\n",
         "#ifdef CONFIG_KSU_SUSFS\n"
-        "extern void susfs_abk_note_char_owner(dev_t dev, unsigned int count);\n"
-        "extern void susfs_abk_forget_char_owner(dev_t dev, unsigned int count);\n"
+        "#include <linux/susfs.h> /* ABK_DRV_OWNER_HOOK */\n"
         "#endif\n\n"
         "int cdev_add(struct cdev *p, dev_t dev, unsigned count)\n{\n",
-        "char_dev.c cdev_add declaration",
+        "char_dev.c cdev_add include",
     )
     text = replace_once(
         text,
@@ -728,10 +788,10 @@ def patch_owner_tracking(root):
         text,
         "int input_register_device(struct input_dev *dev)\n{\n",
         "#ifdef CONFIG_KSU_SUSFS\n"
-        "extern void susfs_abk_note_input_owner(const char *name);\n"
+        "#include <linux/susfs.h> /* ABK_DRV_OWNER_HOOK */\n"
         "#endif\n\n"
         "int input_register_device(struct input_dev *dev)\n{\n",
-        "input.c input_register_device declaration",
+        "input.c input_register_device include",
     )
     text = replace_once(
         text,
@@ -756,10 +816,10 @@ def patch_owner_tracking(root):
         text,
         "static int evdev_connect(struct input_handler *handler, struct input_dev *dev,\n",
         "#ifdef CONFIG_KSU_SUSFS\n"
-        "extern void susfs_abk_note_input_owner(const char *name);\n"
+        "#include <linux/susfs.h> /* ABK_DRV_OWNER_HOOK */\n"
         "#endif\n\n"
         "static int evdev_connect(struct input_handler *handler, struct input_dev *dev,\n",
-        "evdev.c evdev_connect declaration",
+        "evdev.c evdev_connect include",
     )
     text = replace_once(
         text,
@@ -786,7 +846,7 @@ def patch_owner_tracking(root):
         "\tint ret = 0;\n"
         "\tstruct mod_initfree *freeinit;\n\n",
         "#ifdef CONFIG_KSU_SUSFS\n"
-        "extern void susfs_abk_note_module_owner(const char *name);\n"
+        "#include <linux/susfs.h> /* ABK_DRV_OWNER_HOOK */\n"
         "#endif\n\n"
         "static noinline int do_init_module(struct module *mod)\n{\n"
         "\tint ret = 0;\n"
@@ -797,7 +857,7 @@ def patch_owner_tracking(root):
         "kernel/module/main.c do_init_module owner hook",
     )
     save(module_path, text)
-    print("[patch] owner tracking hooks installed in char_dev/input/evdev/module")
+    print("[patch] owner tracking hooks installed in susfs.h/char_dev/input/evdev/module")
 
 
 def main():
