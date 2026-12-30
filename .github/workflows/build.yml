@@ -7136,10 +7136,10 @@ jobs:
           python3 "$PATCHER" "$KERNEL_ROOT" || { echo "::error::driver allowlist patcher FAILED"; exit 1; }
           SRC="$KERNEL_ROOT/common/fs/susfs.c"
           [ -f "$SRC" ] || { echo "::error::missing $SRC"; exit 1; }
-          for TOKEN in ABK_DRV_ALLOWLIST abk_drv_sysfs_is_hidden "mode == 7 || mode == 8 || mode == 9"; do
+          for TOKEN in ABK_DRV_ALLOWLIST abk_drv_sysfs_is_hidden "mode == 7 || mode == 8 || mode == 9" susfs_abk_note_char_owner susfs_abk_note_input_owner susfs_abk_note_module_owner; do
             grep -q "$TOKEN" "$SRC" || { echo "::error::driver allowlist token missing: $TOKEN"; exit 1; }
           done
-          echo "[ABK] dynamic sysfs driver allowlist installed (future /sys/module, /sys/dev/char, /sys/class/input entries hidden from filtered apps)"
+          echo "[ABK] dynamic sysfs driver allowlist installed (future entries hidden from other apps; creator app keeps full access to its own entries)"
 
       - name: 编译内核
         uses: nick-fields/retry@v4

@@ -243,6 +243,199 @@ static bool abk_drv_input_allowed(const struct abk_drv_allowlist *p,
 	return false;
 }
 
+/* ABK_DRV_ALLOWLIST: ownership tracking for entries created directly by an
+ * application process (for example uinput creating input/event devices, or a
+ * driver registering a char device from an application ioctl).  An entry
+ * whose creator UID matches the caller is never hidden from that caller.
+ * Root/system-created entries are not tracked; they remain governed by the
+ * baseline allowlist.
+ */
+#define ABK_DRV_OWNER_CHAR_MAX 512
+#define ABK_DRV_OWNER_INPUT_MAX 256
+#define ABK_DRV_OWNER_MODULE_MAX 128
+
+struct abk_drv_owner_char {
+	u32 major;
+	u32 minor;
+	u32 count;
+	uid_t uid;
+};
+
+struct abk_drv_owner_name {
+	char name[ABK_DRV_NAME_LEN];
+	uid_t uid;
+};
+
+static struct abk_drv_owner_char abk_drv_owner_chars[ABK_DRV_OWNER_CHAR_MAX];
+static u32 abk_drv_owner_char_nr;
+static struct abk_drv_owner_name abk_drv_owner_inputs[ABK_DRV_OWNER_INPUT_MAX];
+static u32 abk_drv_owner_input_nr;
+static struct abk_drv_owner_name abk_drv_owner_modules[ABK_DRV_OWNER_MODULE_MAX];
+static u32 abk_drv_owner_module_nr;
+static DEFINE_SPINLOCK(abk_drv_owner_lock);
+
+static void abk_drv_owner_char_drop_overlap(u32 major, u32 minor, u32 count)
+{
+	u32 i = 0;
+	u32 end = minor + count; /* exclusive */
+
+	while (i < abk_drv_owner_char_nr) {
+		struct abk_drv_owner_char *e = &abk_drv_owner_chars[i];
+		u32 eend = e->minor + e->count;
+		bool overlaps = e->major == major &&
+				minor < eend && e->minor < end;
+
+		if (!overlaps) {
+			i++;
+			continue;
+		}
+		/* A successful cdev_add cannot overlap a live cdev, so an old
+		 * overlapping entry belongs to a removed device. */
+		abk_drv_owner_char_nr--;
+		if (i != abk_drv_owner_char_nr)
+			memmove(&abk_drv_owner_chars[i],
+				&abk_drv_owner_chars[abk_drv_owner_char_nr],
+				sizeof(abk_drv_owner_chars[0]));
+	}
+}
+
+void susfs_abk_note_char_owner(dev_t dev, unsigned int count)
+{
+	u32 major = (u32)(dev >> 20);
+	u32 minor = (u32)(dev & 0xfffffU);
+	uid_t uid = current_uid().val;
+	unsigned long flags;
+	struct abk_drv_owner_char *e;
+
+	if (!count)
+		return;
+	spin_lock_irqsave(&abk_drv_owner_lock, flags);
+	abk_drv_owner_char_drop_overlap(major, minor, count);
+	if (uid >= 10000) {
+		if (abk_drv_owner_char_nr >= ABK_DRV_OWNER_CHAR_MAX) {
+			memmove(&abk_drv_owner_chars[0],
+				&abk_drv_owner_chars[1],
+				(ABK_DRV_OWNER_CHAR_MAX - 1) *
+				sizeof(abk_drv_owner_chars[0]));
+			abk_drv_owner_char_nr = ABK_DRV_OWNER_CHAR_MAX - 1;
+		}
+		e = &abk_drv_owner_chars[abk_drv_owner_char_nr++];
+		e->major = major;
+		e->minor = minor;
+		e->count = count;
+		e->uid = uid;
+	}
+	spin_unlock_irqrestore(&abk_drv_owner_lock, flags);
+}
+
+void susfs_abk_forget_char_owner(dev_t dev, unsigned int count)
+{
+	u32 major = (u32)(dev >> 20);
+	u32 minor = (u32)(dev & 0xfffffU);
+	unsigned long flags;
+
+	if (!count)
+		return;
+	spin_lock_irqsave(&abk_drv_owner_lock, flags);
+	abk_drv_owner_char_drop_overlap(major, minor, count);
+	spin_unlock_irqrestore(&abk_drv_owner_lock, flags);
+}
+
+static void abk_drv_owner_name_upsert(struct abk_drv_owner_name *tab,
+				      u32 *nr, u32 max,
+				      const char *name, uid_t uid)
+{
+	char tmp[ABK_DRV_NAME_LEN];
+	unsigned long flags;
+	u32 i;
+
+	if (!abk_drv_copy_name(tmp, name))
+		return;
+	spin_lock_irqsave(&abk_drv_owner_lock, flags);
+	for (i = 0; i < *nr; i++) {
+		if (!strcmp(tab[i].name, tmp)) {
+			if (uid >= 10000) {
+				tab[i].uid = uid;
+			} else {
+				(*nr)--;
+				if (i != *nr)
+					memmove(&tab[i], &tab[*nr],
+						sizeof(tab[0]));
+			}
+			spin_unlock_irqrestore(&abk_drv_owner_lock, flags);
+			return;
+		}
+	}
+	if (uid >= 10000) {
+		if (*nr >= max) {
+			memmove(&tab[0], &tab[1],
+				(max - 1) * sizeof(tab[0]));
+			*nr = max - 1;
+		}
+		memcpy(tab[*nr].name, tmp, sizeof(tab[*nr].name));
+		tab[*nr].uid = uid;
+		(*nr)++;
+	}
+	spin_unlock_irqrestore(&abk_drv_owner_lock, flags);
+}
+
+void susfs_abk_note_input_owner(const char *name)
+{
+	abk_drv_owner_name_upsert(abk_drv_owner_inputs,
+				  &abk_drv_owner_input_nr,
+				  ABK_DRV_OWNER_INPUT_MAX, name,
+				  current_uid().val);
+}
+
+void susfs_abk_note_module_owner(const char *name)
+{
+	abk_drv_owner_name_upsert(abk_drv_owner_modules,
+				  &abk_drv_owner_module_nr,
+				  ABK_DRV_OWNER_MODULE_MAX, name,
+				  current_uid().val);
+}
+
+static bool abk_drv_owner_char_matches(u32 packed, uid_t caller)
+{
+	u32 major = packed >> 20;
+	u32 minor = packed & 0xfffffU;
+	unsigned long flags;
+	u32 i;
+	bool ok = false;
+
+	spin_lock_irqsave(&abk_drv_owner_lock, flags);
+	for (i = 0; i < abk_drv_owner_char_nr; i++) {
+		struct abk_drv_owner_char *e = &abk_drv_owner_chars[i];
+
+		if (e->major == major && e->uid == caller &&
+		    minor >= e->minor && minor - e->minor < e->count) {
+			ok = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&abk_drv_owner_lock, flags);
+	return ok;
+}
+
+static bool abk_drv_owner_name_matches(struct abk_drv_owner_name *tab,
+				       u32 *nr, const char *name,
+				       uid_t caller)
+{
+	unsigned long flags;
+	u32 i;
+	bool ok = false;
+
+	spin_lock_irqsave(&abk_drv_owner_lock, flags);
+	for (i = 0; i < *nr; i++) {
+		if (tab[i].uid == caller && !strcmp(tab[i].name, name)) {
+			ok = true;
+			break;
+		}
+	}
+	spin_unlock_irqrestore(&abk_drv_owner_lock, flags);
+	return ok;
+}
+
 static bool abk_drv_sysfs_is_hidden(struct inode *inode)
 {
 	struct abk_drv_allowlist *p;
@@ -255,11 +448,13 @@ static bool abk_drv_sysfs_is_hidden(struct inode *inode)
 	int len;
 	size_t n;
 	bool hidden = false;
+	uid_t owner_uid;
 
 	if (!inode || !inode->i_sb || inode->i_sb->s_magic != SYSFS_MAGIC)
 		return false;
 	if (!abk_drv_current_is_filtered())
 		return false;
+	owner_uid = susfs_abk_effective_caller_uid(current_uid().val);
 	kn = inode->i_private;
 	if (!kn)
 		return false;
@@ -288,6 +483,11 @@ static bool abk_drv_sysfs_is_hidden(struct inode *inode)
 		if (p)
 			hidden = !abk_drv_module_allowed(p, name);
 		rcu_read_unlock();
+		if (hidden &&
+		    abk_drv_owner_name_matches(abk_drv_owner_modules,
+						&abk_drv_owner_module_nr,
+						name, owner_uid))
+			hidden = false;
 		return hidden;
 	}
 	if (!strncmp(path, "/dev/char/", 10)) {
@@ -308,6 +508,8 @@ static bool abk_drv_sysfs_is_hidden(struct inode *inode)
 		if (p)
 			hidden = !abk_drv_char_allowed(p, packed);
 		rcu_read_unlock();
+		if (hidden && abk_drv_owner_char_matches(packed, owner_uid))
+			hidden = false;
 		return hidden;
 	}
 	if (!strncmp(path, "/class/input/", 13)) {
@@ -326,6 +528,11 @@ static bool abk_drv_sysfs_is_hidden(struct inode *inode)
 		if (p)
 			hidden = !abk_drv_input_allowed(p, name);
 		rcu_read_unlock();
+		if (hidden &&
+		    abk_drv_owner_name_matches(abk_drv_owner_inputs,
+						&abk_drv_owner_input_nr,
+						name, owner_uid))
+			hidden = false;
 		return hidden;
 	}
 	return false;
@@ -467,6 +674,132 @@ def patch_susfs(path):
     save(path, text)
 
 
+def patch_owner_tracking(root):
+    """Record the creating process UID for sysfs driver entries it creates.
+
+    The sysfs filter in susfs.c then exempts the creator from seeing its own
+    entries as hidden.  Hooks only call into susfs.c, so no extra headers or
+    exports are required in the core kernel files.
+    """
+    base = os.path.join(root, "common")
+    if not os.path.isdir(os.path.join(base, "fs")):
+        base = root
+
+    char_path = os.path.join(base, "fs", "char_dev.c")
+    text = load(char_path)
+    text = replace_once(
+        text,
+        "int cdev_add(struct cdev *p, dev_t dev, unsigned count)\n{\n",
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "extern void susfs_abk_note_char_owner(dev_t dev, unsigned int count);\n"
+        "extern void susfs_abk_forget_char_owner(dev_t dev, unsigned int count);\n"
+        "#endif\n\n"
+        "int cdev_add(struct cdev *p, dev_t dev, unsigned count)\n{\n",
+        "char_dev.c cdev_add declaration",
+    )
+    text = replace_once(
+        text,
+        "\tkobject_get(p->kobj.parent);\n\n\treturn 0;\n}\n",
+        "\tkobject_get(p->kobj.parent);\n"
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "\tsusfs_abk_note_char_owner(dev, count);\n"
+        "#endif\n\n"
+        "\treturn 0;\n}\n",
+        "char_dev.c cdev_add owner hook",
+    )
+    text = replace_once(
+        text,
+        "void cdev_del(struct cdev *p)\n{\n"
+        "\tcdev_unmap(p->dev, p->count);\n"
+        "\tkobject_put(&p->kobj);\n}\n",
+        "void cdev_del(struct cdev *p)\n{\n"
+        "\tcdev_unmap(p->dev, p->count);\n"
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "\tsusfs_abk_forget_char_owner(p->dev, p->count);\n"
+        "#endif\n"
+        "\tkobject_put(&p->kobj);\n}\n",
+        "char_dev.c cdev_del owner hook",
+    )
+    save(char_path, text)
+
+    input_path = os.path.join(base, "drivers", "input", "input.c")
+    text = load(input_path)
+    text = replace_once(
+        text,
+        "int input_register_device(struct input_dev *dev)\n{\n",
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "extern void susfs_abk_note_input_owner(const char *name);\n"
+        "#endif\n\n"
+        "int input_register_device(struct input_dev *dev)\n{\n",
+        "input.c input_register_device declaration",
+    )
+    text = replace_once(
+        text,
+        "\terror = device_add(&dev->dev);\n"
+        "\tif (error)\n"
+        "\t\tgoto err_free_vals;\n\n"
+        "\tpath = kobject_get_path(&dev->dev.kobj, GFP_KERNEL);\n",
+        "\terror = device_add(&dev->dev);\n"
+        "\tif (error)\n"
+        "\t\tgoto err_free_vals;\n"
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "\tsusfs_abk_note_input_owner(dev_name(&dev->dev));\n"
+        "#endif\n\n"
+        "\tpath = kobject_get_path(&dev->dev.kobj, GFP_KERNEL);\n",
+        "input.c input_register_device owner hook",
+    )
+    save(input_path, text)
+
+    evdev_path = os.path.join(base, "drivers", "input", "evdev.c")
+    text = load(evdev_path)
+    text = replace_once(
+        text,
+        "static int evdev_connect(struct input_handler *handler, struct input_dev *dev,\n",
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "extern void susfs_abk_note_input_owner(const char *name);\n"
+        "#endif\n\n"
+        "static int evdev_connect(struct input_handler *handler, struct input_dev *dev,\n",
+        "evdev.c evdev_connect declaration",
+    )
+    text = replace_once(
+        text,
+        "\terror = cdev_device_add(&evdev->cdev, &evdev->dev);\n"
+        "\tif (error)\n"
+        "\t\tgoto err_cleanup_evdev;\n\n"
+        "\treturn 0;\n",
+        "\terror = cdev_device_add(&evdev->cdev, &evdev->dev);\n"
+        "\tif (error)\n"
+        "\t\tgoto err_cleanup_evdev;\n"
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "\tsusfs_abk_note_input_owner(dev_name(&evdev->dev));\n"
+        "#endif\n\n"
+        "\treturn 0;\n",
+        "evdev.c evdev_connect owner hook",
+    )
+    save(evdev_path, text)
+
+    module_path = os.path.join(base, "kernel", "module", "main.c")
+    text = load(module_path)
+    text = replace_once(
+        text,
+        "static noinline int do_init_module(struct module *mod)\n{\n"
+        "\tint ret = 0;\n"
+        "\tstruct mod_initfree *freeinit;\n\n",
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "extern void susfs_abk_note_module_owner(const char *name);\n"
+        "#endif\n\n"
+        "static noinline int do_init_module(struct module *mod)\n{\n"
+        "\tint ret = 0;\n"
+        "\tstruct mod_initfree *freeinit;\n\n"
+        "#ifdef CONFIG_KSU_SUSFS\n"
+        "\tsusfs_abk_note_module_owner(mod->name);\n"
+        "#endif\n\n",
+        "kernel/module/main.c do_init_module owner hook",
+    )
+    save(module_path, text)
+    print("[patch] owner tracking hooks installed in char_dev/input/evdev/module")
+
+
 def main():
     if len(sys.argv) != 2:
         sys.stderr.write("usage: patch_abk_drv_allowlist.py <kernel_root>\n")
@@ -478,6 +811,7 @@ def main():
     if not os.path.isfile(susfs):
         die("fs/susfs.c not found under " + root)
     patch_susfs(susfs)
+    patch_owner_tracking(root)
     text = load(susfs)
     for token in (
         MARKER,
@@ -486,6 +820,12 @@ def main():
         "abk_drv_allow_add_char",
         "abk_drv_allow_add_input",
         "abk_drv_allow_commit",
+        "susfs_abk_note_char_owner",
+        "susfs_abk_forget_char_owner",
+        "susfs_abk_note_input_owner",
+        "susfs_abk_note_module_owner",
+        "abk_drv_owner_char_matches",
+        "abk_drv_owner_name_matches",
         "mode == 7 || mode == 8 || mode == 9",
     ):
         if token not in text:
