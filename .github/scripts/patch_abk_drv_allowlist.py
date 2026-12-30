@@ -174,6 +174,12 @@ static void abk_drv_allow_commit(struct abk_drv_allowlist *newp)
 	kvfree(old);
 }
 
+#if IS_ENABLED(CONFIG_KSU)
+/* Defined later in this file by the isolated-target patch; declare it here
+ * because abk_drv_current_is_filtered() is emitted before that definition. */
+extern bool __ksu_is_allow_uid_for_current(uid_t uid);
+#endif
+
 static bool abk_drv_current_is_filtered(void)
 {
 	uid_t real = current_uid().val;
